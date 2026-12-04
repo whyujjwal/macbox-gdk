@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +111,8 @@ pub(crate) struct InitArgs {
     pub(crate) cache: [u8; 1024],
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
+    /// The Unix bridge enabled the metadata-only producer trace.
+    pub(crate) producer_metadata: u64,
 }
 
 #[repr(C)]
@@ -200,6 +202,8 @@ pub(crate) struct GraphicsArgs {
     pub(crate) geometry_len: u64,
     pub(crate) fragment: u64,
     pub(crate) fragment_len: u64,
+    /// Static DXIL RGBA write masks by SV_Target index. 0xff means unknown.
+    pub(crate) fragment_color_exports: [u8; 8],
     pub(crate) colors: [u64; 8],
     pub(crate) depth: u64,
     pub(crate) stencil: u64,

@@ -1138,6 +1138,40 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
     Some(MeshOutputs::of(&elements(FourCC::OSG1)?, &elements(FourCC::PSG1)?, half(12), half(14)))
 }
 
+/// Channels written by the pixel program, in RGBA bit order at each `SV_Target` index.
+/// A missing or malformed `OSG1` yields `None`. A valid signature with no
+/// color writes yields all zeros. These indices precede any pipeline blend mapping.
+pub fn pixel_color_exports(dxil: &[u8]) -> Option<[u8; 8]> {
+    use crate::dxbc::u32_at;
+    let container = Container::parse(dxil).ok()?;
+    let signature = container.part(FourCC::OSG1)?.data;
+    let count = u32_at(signature, 0).ok()? as usize;
+    let base = u32_at(signature, 4).ok()? as usize;
+    if base < 8 {
+        return None;
+    }
+    let end = base.checked_add(count.checked_mul(32)?)?;
+    let mut exports = [None; 8];
+    for row in signature.get(base..end)?.chunks_exact(32) {
+        let name = u32_at(row, 4).ok()? as usize;
+        if u32_at(row, 0).ok()? != 0 || name < end || !signature.get(name..)?.contains(&0) {
+            return None;
+        }
+        match u32_at(row, 12).ok()? {
+            64 => {} // D3D_NAME_TARGET
+            65..=69 => continue, // Depth, coverage, or stencil reference.
+            _ => return None,
+        }
+        let target = u32_at(row, 8).ok()?;
+        let channels = exports.get_mut(target as usize)?;
+        if u32_at(row, 20).ok()? != target || channels.is_some() {
+            return None;
+        }
+        *channels = Some(row[24] & !row[25] & 0xf); // Declared and not NeverWrites.
+    }
+    Some(exports.map(|channels| channels.unwrap_or(0)))
+}
+
 struct Prepared<'a> {
     c: Container<'a>,
     native: NativeProgram,
@@ -1744,6 +1778,62 @@ mod tests {
         mesh_outputs(dxil).map(|o| o.bytes())
     }
     use crate::native::{ComputeIo, StageIo};
+
+    fn pixel_output(target: u32, usage: u8) -> SigElement {
+        SigElement {
+            name: "SV_Target".into(),
+            index: target,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(target),
+            col: 0,
+            cols: 4,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn pixel_exports_report_written_channels_by_semantic() {
+        let mut depth = pixel_output(0, 1);
+        depth.name = "SV_Depth".into();
+        depth.kind = 17;
+        depth.row = None;
+        depth.cols = 1;
+        let mut target7 = pixel_output(7, 0b0010);
+        target7.cols = 2;
+        let outputs = [pixel_output(1, 0b1000), depth, pixel_output(0, 0b0101), target7];
+        let mut signature = container::signature(&outputs, false);
+        // OSG1 rows are ordered by register, with the depth output last.
+        // Leave the undeclared Target7 channels unset in NeverWrites.
+        signature[8 + 2 * 32 + 25] = 0b0001;
+        let program = crate::dxbc::build(&[(FourCC::OSG1, &signature)]);
+        assert_eq!(pixel_color_exports(&program), Some([5, 8, 0, 0, 0, 0, 0, 2]));
+    }
+
+    #[test]
+    fn pixel_exports_distinguish_no_writes_from_unknown() {
+        let signature = container::signature(&[pixel_output(0, 0)], false);
+        let empty = container::signature(&[], false);
+        for signature in [&signature, &empty] {
+            let program = crate::dxbc::build(&[(FourCC::OSG1, signature)]);
+            assert_eq!(pixel_color_exports(&program), Some([0; 8]));
+        }
+        assert_eq!(pixel_color_exports(&crate::dxbc::build(&[])), None);
+    }
+
+    #[test]
+    fn pixel_exports_reject_malformed_signatures() {
+        let signature = container::signature(&[pixel_output(0, 1)], false);
+        let truncated = crate::dxbc::build(&[(FourCC::OSG1, &signature[..8])]);
+        assert_eq!(pixel_color_exports(&truncated), None);
+        let mut inconsistent = pixel_output(1, 1);
+        inconsistent.row = Some(0);
+        let signature = container::signature(&[inconsistent], false);
+        let program = crate::dxbc::build(&[(FourCC::OSG1, &signature)]);
+        assert_eq!(pixel_color_exports(&program), None);
+    }
 
     #[test]
     fn indexed_move_initializes_an_input_before_its_first_use() {

@@ -71,7 +71,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -749,7 +749,7 @@ static int upscale_producer_mode;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; u64 producer_metadata; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -795,6 +795,7 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        a->producer_metadata = upscale_producer_mode == PRODUCER_METADATA;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -1650,24 +1651,31 @@ static void upscale_probe(id<MTLCommandBuffer> commands, const char *stage, u64 
 #define PRODUCER_PSO_KNOWN (1ull << 33)
 #define PRODUCER_PSO_BLEND_MASK (PRODUCER_PSO_FRAGMENT - 1)
 enum { PRODUCER_PSO_GROUPS = 8 };
-struct producer_pso_group { u64 state, draws; };
+struct producer_pso_state {
+    u64 blend_and_flags;
+    uint8_t export_mask, source1_mask;
+    bool dual_source;
+};
+struct producer_pso_group { struct producer_pso_state state; u64 draws; };
 struct producer_pso_counts {
     u64 previous_draws, omitted_draws;
     unsigned used;
     struct producer_pso_group groups[PRODUCER_PSO_GROUPS];
 };
 
-static u64 producer_pso_state(u64 blend, int target, int fragment)
+static u64 producer_pso_flags(u64 blend, int target, int fragment)
 {
     return PRODUCER_PSO_KNOWN | (fragment ? PRODUCER_PSO_FRAGMENT : 0)
         | (target ? PRODUCER_PSO_TARGET | (blend & PRODUCER_PSO_BLEND_MASK) : 0);
 }
 
-static void producer_count_pso(struct producer_pso_counts *counts, u64 state, u64 draws)
+static void producer_count_pso(struct producer_pso_counts *counts, struct producer_pso_state state, u64 draws)
 {
     for (unsigned i = 0; i < counts->used; ++i) {
-        if (counts->groups[i].state == state) {
-            counts->groups[i].draws += draws;
+        struct producer_pso_group *group = &counts->groups[i];
+        if (group->state.blend_and_flags == state.blend_and_flags && group->state.export_mask == state.export_mask
+            && group->state.dual_source == state.dual_source && group->state.source1_mask == state.source1_mask) {
+            group->draws += draws;
             return;
         }
     }
@@ -1693,8 +1701,11 @@ static struct {
 static __weak id<MTLTexture> producer_trace_target;
 static u64 producer_next_ns, producer_next_window, producer_next_event;
 
+struct producer_draw_counts { u64 direct, mesh, indirect; };
+
 struct producer_pass {
-    u64 window, event, serial, word, initial_draws;
+    u64 window, event, serial, word;
+    struct producer_draw_counts initial_draws;
     unsigned slot;
     MTLLoadAction load;
     MTLStoreAction store;
@@ -1749,13 +1760,13 @@ static void producer_note(const char *operation, id<MTLTexture> texture, NSUInte
 }
 
 static struct producer_pass producer_prepare_pass(MTLRenderPassColorAttachmentDescriptor *attachment,
-                                                  unsigned slot, u64 serial, u64 word, u64 draws)
+                                                  unsigned slot, u64 serial, u64 word, struct producer_draw_counts draws)
 {
     u64 event = producer_event();
     if (!event) return (struct producer_pass){0};
     MTLClearColor clear = attachment.clearColor;
     if (upscale_producer_mode == PRODUCER_METADATA)
-        producer_pso_counts = (struct producer_pso_counts){ .previous_draws = draws };
+        producer_pso_counts = (struct producer_pso_counts){ .previous_draws = draws.direct + draws.mesh + draws.indirect };
     return (struct producer_pass){
         .window = producer_trace.window, .event = event, .serial = serial, .word = word, .initial_draws = draws,
         .slot = slot, .load = attachment.loadAction, .store = attachment.storeAction,
@@ -1781,7 +1792,7 @@ static void producer_count_pipeline_span(unsigned slot, u64 pipeline, u64 draws)
     counts->previous_draws = draws;
     if (!span) return;
     NSData *metadata = pipeline ? objc_getAssociatedObject(OBJ(pipeline), &producer_pso_key) : nil;
-    u64 state = 0;
+    struct producer_pso_state state = { .export_mask = UINT8_MAX, .source1_mask = UINT8_MAX };
     if (metadata.length == 8 * sizeof(state))
         memcpy(&state, (const uint8_t *)metadata.bytes + slot * sizeof(state), sizeof(state));
     producer_count_pso(counts, state, span);
@@ -1792,29 +1803,42 @@ static void producer_report_pipelines(struct producer_pass pass)
     const struct producer_pso_counts *counts = &producer_pso_counts;
     for (unsigned i = 0; i < counts->used; ++i) {
         struct producer_pso_group group = counts->groups[i];
-        uint32_t blend = (uint32_t)(group.state & PRODUCER_PSO_BLEND_MASK);
+        u64 flags = group.state.blend_and_flags;
+        uint32_t blend = (uint32_t)(flags & PRODUCER_PSO_BLEND_MASK);
+        bool exports_known = group.state.export_mask != UINT8_MAX;
+        bool source1_known = group.state.source1_mask != UINT8_MAX;
+        // Export masks use DXIL's R=1, G=2, B=4, A=8. The PSO write mask is Metal's.
         fprintf(stderr, "macbox_metal: upscale producer pipeline event=%llu slot=%u draws=%llu known=%d "
-                        "fragment=%d target=%d write_mask=0x%x blend=%u rgb=%u,%u,%u alpha=%u,%u,%u\n",
+                        "fragment=%d target=%d write_mask=0x%x blend=%u rgb=%u,%u,%u alpha=%u,%u,%u "
+                        "export_known=%d export_mask=0x%x dual_source=%d source1_known=%d source1_mask=0x%x\n",
                 (unsigned long long)pass.event, pass.slot, (unsigned long long)group.draws,
-                (group.state & PRODUCER_PSO_KNOWN) != 0, (group.state & PRODUCER_PSO_FRAGMENT) != 0,
-                (group.state & PRODUCER_PSO_TARGET) != 0, blend >> 27 & 15, blend & 1,
+                (flags & PRODUCER_PSO_KNOWN) != 0, (flags & PRODUCER_PSO_FRAGMENT) != 0,
+                (flags & PRODUCER_PSO_TARGET) != 0, blend >> 27 & 15, blend & 1,
                 blend >> 1 & 31, blend >> 6 & 31, blend >> 11 & 7,
-                blend >> 14 & 31, blend >> 19 & 31, blend >> 24 & 7);
+                blend >> 14 & 31, blend >> 19 & 31, blend >> 24 & 7,
+                exports_known, exports_known ? (unsigned)group.state.export_mask : 0u, group.state.dual_source,
+                source1_known, source1_known ? (unsigned)group.state.source1_mask : 0u);
     }
     if (counts->omitted_draws)
         fprintf(stderr, "macbox_metal: upscale producer pipeline event=%llu slot=%u omitted_draws=%llu\n",
                 (unsigned long long)pass.event, pass.slot, (unsigned long long)counts->omitted_draws);
 }
 
-static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass pass, u64 draws, id<MTLBuffer> visibility)
+static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass pass, struct producer_draw_counts draws,
+                             id<MTLBuffer> visibility)
 {
     const char *load = pass.load == MTLLoadActionClear ? "clear" : pass.load == MTLLoadActionLoad ? "load" : "dontcare";
     const char *store = pass.store == MTLStoreActionStore ? "store" : "dontcare";
+    u64 direct = draws.direct - pass.initial_draws.direct;
+    u64 mesh = draws.mesh - pass.initial_draws.mesh;
+    u64 indirect = draws.indirect - pass.initial_draws.indirect;
     fprintf(stderr, "macbox_metal: upscale producer window=%llu event=%llu serial=%llu word=%llu op=render slot=%u "
-                    "load=%s store=%s clear_rgb_zero=%d clear_alpha_zero=%d draws=%llu sampled=%d\n",
+                    "load=%s store=%s clear_rgb_zero=%d clear_alpha_zero=%d draws=%llu sampled=%d "
+                    "direct_draws=%llu mesh_draws=%llu indirect_records=%llu\n",
             (unsigned long long)pass.window, (unsigned long long)pass.event, (unsigned long long)pass.serial,
             (unsigned long long)pass.word, pass.slot, load, store, pass.load == MTLLoadActionClear && pass.clear_rgb_zero,
-            pass.load == MTLLoadActionClear && pass.clear_alpha_zero, (unsigned long long)(draws - pass.initial_draws), pass.sample);
+            pass.load == MTLLoadActionClear && pass.clear_alpha_zero, (unsigned long long)(direct + mesh + indirect), pass.sample,
+            (unsigned long long)direct, (unsigned long long)mesh, (unsigned long long)indirect);
     if (upscale_producer_mode == PRODUCER_METADATA) producer_report_pipelines(pass);
     if (visibility) {
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -2919,6 +2943,7 @@ static NTSTATUS make_pipeline(void *p)
 struct vertex_input { char name[40]; u64 format, offset, slot, instanced, step_rate; };
 struct graphics_args {
     u64 kind, first, first_len, geometry, geometry_len, fragment, fragment_len;
+    uint8_t fragment_color_exports[8];
     u64 colors[8], depth, stencil, samples, alpha_to_coverage, topology, blend[8];
     u64 inputs;
     struct vertex_input input[16];
@@ -3122,9 +3147,16 @@ static NTSTATUS make_graphics(void *p)
                 return 0;
             }
             if (upscale_producer_mode == PRODUCER_METADATA) {
-                u64 states[8];
-                for (unsigned i = 0; i < 8; ++i)
-                    states[i] = producer_pso_state(a->blend[i], a->colors[i] != 0, fragment != nil);
+                struct producer_pso_state states[8];
+                for (unsigned i = 0; i < 8; ++i) {
+                    states[i] = (struct producer_pso_state){
+                        .blend_and_flags = producer_pso_flags(a->blend[i], a->colors[i] != 0, fragment != nil),
+                        // In dual-source mode SV_Target1 becomes attachment 0's second operand.
+                        .export_mask = dual && i == 1 ? 0 : a->fragment_color_exports[i],
+                        .source1_mask = dual && i == 0 ? a->fragment_color_exports[1] : UINT8_MAX,
+                        .dual_source = dual != 0,
+                    };
+                }
                 objc_setAssociatedObject(pipeline, &producer_pso_key,
                     [NSData dataWithBytes:states length:sizeof(states)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -3928,7 +3960,7 @@ static NTSTATUS submit(void *p)
 #define END_PRODUCER_PASS(pipeline) if (traced_pass.event) { \
             u64 draws = st_draw + st_mesh + st_irc; \
             if (upscale_producer_mode == PRODUCER_METADATA) producer_count_pipeline_span(traced_pass.slot, pipeline, draws); \
-            if (producer_end_pass(commands, traced_pass, draws, traced_visibility)) { \
+            if (producer_end_pass(commands, traced_pass, (struct producer_draw_counts){st_draw, st_mesh, st_irc}, traced_visibility)) { \
                 rfence_armed = 0; render_barrier_pending = 0; \
             } \
             traced_pass = (struct producer_pass){0}; \
@@ -4589,7 +4621,8 @@ static NTSTATUS submit(void *p)
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                     if (__builtin_expect(upscale_producer_mode, 0) && !traced_pass.event
                         && producer_matches(ct, d.level, d.slice)) {
-                        traced_pass = producer_prepare_pass(d, (unsigned)i, last_serial + 1, at, st_draw + st_mesh + st_irc);
+                        traced_pass = producer_prepare_pass(d, (unsigned)i, last_serial + 1, at,
+                                                            (struct producer_draw_counts){st_draw, st_mesh, st_irc});
                         if (traced_pass.sample) {
                             traced_visibility = [device newBufferWithLength:sizeof(u64) options:MTLResourceStorageModeShared];
                             if (traced_visibility) {

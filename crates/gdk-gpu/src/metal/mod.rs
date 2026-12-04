@@ -48,6 +48,7 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Metal {
     bridge: Bridge,
     presenting: Mutex<Presenting>,
+    producer_metadata: bool,
 }
 
 /// The Metal backend, made on first use; `None` when the bridge or the
@@ -104,6 +105,7 @@ fn make() -> Result<Metal, String> {
         cache,
         name: [0; 64],
         err: [0; 128],
+        producer_metadata: 0,
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -132,7 +134,11 @@ fn make() -> Result<Metal, String> {
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::texback::announce();
-    Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
+    Ok(Metal {
+        bridge,
+        presenting: Mutex::new(Presenting::default()),
+        producer_metadata: init.producer_metadata != 0,
+    })
 }
 
 /// A compute pipeline: its handle and thread-group size.
@@ -281,6 +287,11 @@ impl Metal {
             Program::Geometry { vertex, geometry } => (3, vertex, Some(geometry)),
         };
         let mesh = kind == 2;
+        let fragment_color_exports = if self.producer_metadata {
+            fragment.map_or([0; 8], |dxil| gdk_shader::emit::pixel_color_exports(dxil).unwrap_or([u8::MAX; 8]))
+        } else {
+            [u8::MAX; 8]
+        };
         let mut a = bridge::GraphicsArgs {
             kind,
             first: first.as_ptr() as u64,
@@ -289,6 +300,7 @@ impl Metal {
             geometry_len: geometry.map_or(0, |g| g.len() as u64),
             fragment: fragment.map_or(0, |f| f.as_ptr() as u64),
             fragment_len: fragment.map_or(0, |f| f.len() as u64),
+            fragment_color_exports,
             colors: targets.colors,
             depth: targets.depth,
             stencil: targets.stencil,
