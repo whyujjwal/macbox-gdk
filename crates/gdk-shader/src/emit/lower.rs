@@ -492,6 +492,8 @@ struct Lower<'a> {
     half_outputs: HashMap<u8, bool>,
     /// How lane masks become data.
     mask_data: MaskData,
+    /// Whole-wave masks whose SCC is used as data, by the SCC value.
+    mask_flags: Map<Value, Value>,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
@@ -643,8 +645,63 @@ const LANE_MASK: Why = "a lane mask read as data";
 /// And the SCC such an operation writes ("some lane is set"): the wave's
 /// one bit, which a lane that left the wave's path does not have. Branches
 /// on it go by the lane's own bit and a select after the lane loop it
-/// closed takes it as clear (`structure`); any other read stops with this.
-const MASK_FLAG: Why = "the flag of a lane-mask operation read as data";
+/// closed takes it as clear (`structure`). Whole-wave masks can also give
+/// the scalar flag directly; the remaining reads stop with this.
+pub(super) const MASK_FLAG: Why = "the flag of a lane-mask operation read as data";
+/// A value leaving a folded whole-wave section has no simulated shape.
+pub(super) const SECTION_STEP: Why = "a whole-wave section step the simulation does not follow";
+
+/// SCC of ordinary bitwise operations on masks contained in the writer's
+/// execution mask. All lanes that can set the result reach the writer.
+fn active_mask_flags(
+    p: &Program,
+    st: &Structured,
+    wave64: bool,
+    lockstep: Option<&super::lockstep::Plan>,
+) -> Map<Value, Value> {
+    let mut flags = Map::default();
+    if p.thread_counts {
+        return flags;
+    }
+    let width = if wave64 { "_b64" } else { "_b32" };
+    for (block, inst) in p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, body)| body.insts.iter().map(move |inst| (block, inst)))
+    {
+        let op = inst
+            .name()
+            .strip_prefix("s_")
+            .and_then(|name| name.strip_suffix(width));
+        if matches!(
+            op,
+            Some("and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor" | "not")
+        ) && let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            ..
+        } = inst.fields
+            && let (Some(flag), Some(mask)) = (inst.write(Reg::Scc), inst.write(Reg::S(code)))
+            && st.active.contains(&mask)
+            && let Some(&lanes) = st.masks.get(&mask)
+            && (lockstep.is_some_and(|plan| plan.blocks[block])
+                || !st.bools.meet(&[(lanes, true), (st.reach[block], false)]))
+        {
+            flags.insert(flag, mask);
+        }
+    }
+    if !flags.is_empty() {
+        let used: Set<_> = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| !matches!(i.fields, Fields::Sopp { .. }))
+            .filter_map(|i| i.read(Reg::Scc))
+            .collect();
+        flags.retain(|flag, _| used.contains(flag));
+    }
+    flags
+}
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -873,6 +930,7 @@ impl<'a> Lower<'a> {
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
         let mut computed_alike: Option<HashSet<Value>> = None;
+        let mut mask_flags = Map::default();
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -881,7 +939,12 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
+            // A ballot cannot see bits a mask operation sets for lanes the
+            // group did not dispatch.
+            if group >= wave && group.is_multiple_of(wave) {
+                mask_flags = active_mask_flags(p, x.st, x.native.wave64, lockstep);
+            }
+            console_lanes = !mask_flags.is_empty() || insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
@@ -1130,6 +1193,7 @@ impl<'a> Lower<'a> {
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
                 _ => MaskData::None,
             },
+            mask_flags,
             mask_ok: false,
             ballots: Map::default(),
             half_ballots: Map::default(),
@@ -1520,6 +1584,9 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
         for b in 0..p.blocks.len() {
+            if self.lockstep.is_some_and(|plan| plan.expand_sections && plan.blocks[b]) {
+                continue;
+            }
             let found = super::wave::sections(p, b);
             for (&start, sec) in &found {
                 for i in start + 1..sec.end {
@@ -1555,17 +1622,16 @@ impl<'a> Lower<'a> {
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
     fn section_inst(&mut self, b: usize, i: usize, start: usize) {
-        const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh)) {
+                match shape.ok_or(SECTION_STEP).and_then(|sh| self.shape(sh)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
             } else {
-                Val::Missing(UNKNOWN)
+                Val::Missing(SECTION_STEP)
             };
             self.vals.insert(w, val);
         }
@@ -4363,6 +4429,34 @@ impl<'a> Lower<'a> {
 
     // ---- instructions ----
 
+    fn mask_flag(&mut self, mask: Value) -> Result<V, Why> {
+        let at = self.cur;
+        let (lo, hi) = if self.halves {
+            if at != self.level {
+                return Err(MASK_FLAG);
+            }
+            if self.across_here() {
+                let bit = self.boolean(self.x.st.masks[&mask], at)?;
+                self.ballot_across_halves(bit, at)?
+            } else if self.exchange_halves_in(self.cur_ir) {
+                let bit = self.boolean(self.x.st.masks[&mask], at)?;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![self.s.t.i32; 4]);
+                let ballot = self.s.op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                self.s.flags |= flags::WAVE_OPS;
+                let own = self.s.m.extract(at, ballot, 0);
+                self.exchanged_ballot(at, own)
+            } else {
+                return Err(MASK_FLAG);
+            }
+        } else {
+            self.mask_dword(mask)?;
+            self.ballots[&mask]
+        };
+        let words = self.s.m.bin(at, Bin::Or, lo, hi);
+        let zero = self.s.m.i32(0);
+        Ok(self.s.m.cmp(at, pred::NE, words, zero))
+    }
+
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
@@ -4422,7 +4516,15 @@ impl<'a> Lower<'a> {
                     // What a lane-mask operation leaves in SCC is no mask.
                     let flag = reg == Reg::Scc && why == LANE_MASK;
                     let why = if flag { MASK_FLAG } else { why };
-                    self.vals.insert(v, Val::Missing(why));
+                    let val = if flag && let Some(&mask) = self.mask_flags.get(&v) {
+                        match self.mask_flag(mask) {
+                            Ok(bit) => Val::Bit(bit),
+                            Err(why) => Val::Missing(why),
+                        }
+                    } else {
+                        Val::Missing(why)
+                    };
+                    self.vals.insert(v, val);
                 }
                 Ok(())
             }

@@ -156,9 +156,117 @@ fn a_select_on_the_flag_inside_the_loop_stays_refused() {
 /// What the flag of a lane-mask operation read as a number stops with.
 const REFUSAL: &str = "the flag of a lane-mask operation read as data";
 
+/// Only the last lane sets VCC. The mask operation sets SCC for the whole
+/// wave, and every lane stores the resulting scalar select. With an
+/// out-of-range lane number the mask is empty and every lane stores zero.
+fn whole_wave_flag(wide: bool, selected_lane: u8) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    w.push(branch(2, 0)); // s_branch to the next instruction, in a new block.
+    w.push(0x7D84_0000 | u32::from(128 + selected_lane)); // v_cmp_eq_u32 vcc, lane, v0
+    w.push(sop2(if wide { 0x0f } else { 0x0e }, 2, VCC, EXEC));
+    w.push(sop2(0x0a, 4, 129, 128)); // s_cselect_b32 s4, 1, 0
+    w.push(vop1(1, 1, 4)); // v_mov_b32 v1, s4
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+#[test]
+fn a_whole_wave_mask_flag_translates_for_wave32_and_wave64() {
+    for want in [true, false] {
+        let lane32 = if want { 31 } else { 32 };
+        let lane64 = if want { 63 } else { 64 };
+        let w32 = whole_wave_flag(false, lane32);
+        let w64 = whole_wave_flag(true, lane64);
+        let case32 = narrow(&w32);
+        let case64 = native(&w64, 64, 0);
+        for case in [&case32, &case64] {
+            let program = crate::ir::build(&case.code, case.wave64, case.vgprs).expect("the program");
+            assert!(program.blocks.iter().skip(1).any(|block| {
+                block.insts.iter().any(|inst| matches!(inst.name(), "s_and_b32" | "s_and_b64"))
+            }));
+        }
+        assert_eq!(
+            lowered(&case32, true, false).expect("wave32").wave_size,
+            Some(32)
+        );
+        assert_eq!(
+            lowered(&case64, false, false).expect("wave64").wave_size,
+            Some(64)
+        );
+        assert_eq!(
+            lowered(&case64, true, true)
+                .expect("exact split wave64")
+                .wave_size,
+            Some(32)
+        );
+    }
+}
+
+#[test]
+fn a_flag_of_a_partially_dispatched_wave_stays_refused() {
+    let program = native(&whole_wave_flag(true, 31), 32, 0);
+    let why = lowered(&program, true, true)
+        .err()
+        .expect("partially dispatched wave")
+        .to_string();
+    assert!(why.contains(REFUSAL), "{why}");
+}
+
+/// The first comparison sets a bit only in the last lane. Its scalar branch
+/// takes the entire wave to a block where only lane one sets the second mask.
+/// The scalar select there must write one in every lane, including those that
+/// would have skipped the block if the first branch used each lane's own bit.
+fn flag_behind_mask_branch(wide: bool) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(V16_IS_32_TIMES_V0);
+    let and = if wide { 0x0f } else { 0x0e };
+    let last = if wide { 63 } else { 31 };
+    w.push(0x7D84_0000 | (128 + last)); // v_cmp_eq_u32 vcc, last, v0
+    w.push(sop2(and, 2, VCC, EXEC));
+    let branch_index = w.len();
+    w.push(0);
+    w.push(0x7D84_0081); // v_cmp_eq_u32 vcc, 1, v0
+    w.push(sop2(and, 2, VCC, EXEC));
+    w.push(sop2(0x0a, 4, 129, 128)); // s_cselect_b32 s4, 1, 0
+    w.push(vop1(1, 1, 4));
+    w.extend(store(1, 0));
+    w[branch_index] = branch(4, (w.len() - branch_index - 1) as i16); // s_cbranch_scc0 end
+    w.push(S_ENDPGM);
+    w
+}
+
+fn emit_flag_behind_mask_branch(wide: bool, lockstep: bool) -> Result<super::HostShader, crate::ShaderError> {
+    let words = flag_behind_mask_branch(wide);
+    let native = if wide { native(&words, 64, 0) } else { narrow(&words) };
+    let program = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
+    let structure = crate::structure::structure(&program)?;
+    let resources = crate::resource::track(&program, &native.layout, native.stage, Some(&structure))?;
+    let io = crate::io::raise(&program, &native)?;
+    let container = crate::Container { parts: Vec::new() };
+    let options = super::Options {
+        host_wave32: true,
+        halves_exchange: lockstep,
+        halves_walk: lockstep,
+        halves_whole_wave: lockstep,
+        ..Default::default()
+    };
+    super::emit_with(&container, &native, &program, &structure, &io, &resources, options)
+}
+
+#[test]
+fn scalar_select_behind_a_mask_branch_requires_a_whole_wave() {
+    for wide in [false, true] {
+        let error = emit_flag_behind_mask_branch(wide, false).err().expect("the branch skips lanes");
+        assert!(error.to_string().contains(REFUSAL), "{error}");
+        emit_flag_behind_mask_branch(wide, true).unwrap_or_else(|error| panic!("wide {wide}: {error}"));
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
-    use super::super::halves_local_tests::gpu::differences_with;
+    use super::super::halves_local_tests::gpu::{differences_in_shader, differences_with};
     use super::super::lower;
     use super::*;
 
@@ -175,5 +283,36 @@ mod gpu {
         };
         let failed = differences_with("flag", &flag(true, false), 0, local, 1, &want);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn both_halves_store_the_same_whole_wave_flag() {
+        // Lane 63 exists in the upper half only. The lower half must also
+        // store one. No lane compares equal to 64.
+        for (lane, value) in [(63, 1), (64, 0)] {
+            let want = [value; 64];
+            let local = lower::HalvesLocal {
+                reads: true,
+                lds: false,
+            };
+            let failed = differences_with(
+                "whole-wave flag",
+                &whole_wave_flag(true, lane),
+                0,
+                local,
+                1,
+                &want,
+            );
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
+        }
+    }
+
+    #[test]
+    fn every_lane_after_a_mask_branch_sees_the_scalar_flag() {
+        for (wide, lanes) in [(false, 32), (true, 64)] {
+            let shader = emit_flag_behind_mask_branch(wide, true).expect("lockstep shader");
+            let failed = differences_in_shader("scalar flag after mask branch", &shader, 1, &vec![1; lanes]);
+            assert!(failed.is_empty(), "{}", failed.join("\n"));
+        }
     }
 }

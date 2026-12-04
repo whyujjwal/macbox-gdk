@@ -98,6 +98,8 @@ pub(crate) struct GroupBranch {
 pub(crate) struct Plan {
     /// Blocks every thread of the group reaches together.
     pub blocks: Vec<bool>,
+    /// On retry, lower whole-wave sections in those blocks instruction by instruction.
+    pub expand_sections: bool,
     /// Subset of `blocks` on a cycle (need a post-load barrier in
     /// `exchanged_halves`).
     pub looped: Vec<bool>,
@@ -120,7 +122,6 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         && options.halves_walk
         && options.halves_exchange
         && options.host_wave32
-        && native.wave64
         && native.stage == HwStage::Cs)
     {
         return None;
@@ -129,7 +130,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     };
     let threads: u32 = cs.threads.iter().product();
-    if threads <= 32 || threads > 1024 {
+    if (!native.wave64 && threads != 32) || (native.wave64 && threads <= 32) || threads > 1024 {
         return None;
     }
 
@@ -143,7 +144,9 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         ..options
     };
 
-    if emit_form_with(input, strict_opts(false), None, None).is_ok() {
+    // A one-host-wave program only comes here after its normal lowering
+    // refuses a mask flag. Wave64 also tries to replace approximate reads.
+    if native.wave64 && emit_form_with(input, strict_opts(false), None, None).is_ok() {
         return None;
     }
 
@@ -194,6 +197,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     let rpo = rpo_index(&q);
     let mut plan = Plan {
         blocks: vec![false; n],
+        expand_sections: false,
         looped: vec![false; n],
         branches: Map::default(),
         barriers: Set::default(),
@@ -303,12 +307,11 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     emit_form_with(&form, strict_opts(false), None, Some(&plan)).ok()
 }
 
-/// Whole-program lockstep lowering for a compute shader whose entire thread
-/// group is one console wave64 (`32 < threads <= 64`, i.e., two 32-lane host
-/// waves).
+/// Whole-program lockstep lowering for a compute shader whose thread group
+/// is one console wave. Its host uses one wave for wave32 or two for wave64.
 ///
 /// On the console all threads of a one-wave group share a single PC: every
-/// branch takes all 64 lanes to the same block, and every vector/memory/LDS
+/// branch takes all lanes to the same block, and every vector/memory/LDS
 /// instruction is masked by `EXEC`. Keeping the original CFG and synchronizing
 /// every lane-dependent branch across the two host waves makes every block
 /// run in group lockstep — enabling exact cross-half ballots, lane reads,
@@ -477,10 +480,11 @@ fn one_wave_exact(
 
     let mut plan = Plan {
         blocks: reachable.clone(),
+        expand_sections: false,
         looped,
         branches: Map::default(),
         barriers: Set::default(),
-        syncs_lds: cs.lds_bytes() > 0,
+        syncs_lds: p.wave64 && cs.lds_bytes() > 0,
     };
 
     // Classify every reachable branch block.
@@ -561,7 +565,7 @@ fn one_wave_exact(
                     let def_name = p.blocks[db].insts[di].name();
                     // Ops that can set bits in non-dispatched lanes (`threads..64`)
                     // only match the console when all 64 lanes are dispatched.
-                    if threads < 64
+                    if p.wave64 && threads < 64
                         && matches!(
                             def_name,
                             "s_cmp_eq_u64"
@@ -603,7 +607,7 @@ fn one_wave_exact(
     // Order intra-wave LDS across the two 32-lane host waves: placing a group
     // barrier before and after every LDS write/atomic orders every RAW, WAR
     // and WAW pair across all paths and loop iterations.
-    if cs.lds_bytes() > 0 {
+    if p.wave64 && cs.lds_bytes() > 0 {
         for (b, block) in p.blocks.iter().enumerate() {
             if !reachable[b] {
                 continue;
@@ -638,7 +642,17 @@ fn one_wave_exact(
         io: input.io,
         res: &res,
     };
-    emit_form_with(&form, strict, None, Some(&plan)).ok()
+    let made = emit_form_with(&form, strict, None, Some(&plan));
+    let wave = if p.wave64 { 64 } else { 32 };
+    if threads == wave
+        && matches!(made, Err(ShaderError::Unsupported { what: lower::SECTION_STEP, .. }))
+    {
+        // A full wave in lockstep has a host thread for every lane a
+        // section enables. Let those threads execute the section directly.
+        plan.expand_sections = true;
+        return emit_form_with(&form, strict, None, Some(&plan)).ok();
+    }
+    made.ok()
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).

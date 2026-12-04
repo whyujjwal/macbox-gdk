@@ -318,6 +318,8 @@ mod mark_tests;
 mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
+#[cfg(test)]
+mod mask_poll_tests;
 mod deltas;
 mod rect;
 pub use container::sign as sign_container;
@@ -1442,11 +1444,19 @@ fn emit_pruned(
         if let Some(exact) = walk::exact(input, options) {
             return Ok(exact);
         }
-        if let Some(exact) = lockstep::exact(input, options) {
+        if input.native.wave64 && let Some(exact) = lockstep::exact(input, options) {
             return Ok(exact);
         }
     }
-    emit_form(input, options, keep)
+    let made = emit_form(input, options, keep);
+    if keep.is_none()
+        && !input.native.wave64
+        && matches!(made, Err(ShaderError::Unsupported { what: lower::MASK_FLAG, .. }))
+        && let Some(exact) = lockstep::exact(input, options)
+    {
+        return Ok(exact);
+    }
+    made
 }
 
 /// [`emit_pruned`] of the program as `input` has it.

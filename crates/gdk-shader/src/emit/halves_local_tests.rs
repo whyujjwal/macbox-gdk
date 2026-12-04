@@ -605,6 +605,15 @@ pub(super) mod gpu {
         want: &[u32],
     ) -> Vec<String> {
         let shader = shader(lowered_with(words, 64, lds_bytes, true, local).expect("in halves"));
+        differences_in_shader(what, &shader, per_lane, want)
+    }
+
+    pub(in super::super) fn differences_in_shader(
+        what: &str,
+        shader: &super::super::HostShader,
+        per_lane: usize,
+        want: &[u32],
+    ) -> Vec<String> {
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),
             View::Buffer {
@@ -623,7 +632,7 @@ pub(super) mod gpu {
         let mut failed = Vec::new();
         for (adapter, host) in &hosts {
             let label = format!("{adapter} ({what})");
-            let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+            let Ok((root, pso)) = host.compute_pipeline(shader) else {
                 panic!("{label}: no pipeline");
             };
             let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -646,12 +655,12 @@ pub(super) mod gpu {
                 .filter(|(_, (got, want))| got[..per_lane] != **want)
                 .map(|(l, (got, want))| {
                     format!(
-                        "{label}: lane {l}: {:?}, each half on its own {want:?}",
+                        "{label}: lane {l}: {:?}, expected {want:?}",
                         &got[..per_lane]
                     )
                 })
                 .collect();
-            eprintln!("{label}: {} lanes of 64 differ", wrong.len());
+            eprintln!("{label}: {} lanes of {} differ", wrong.len(), want.len() / per_lane);
             failed.extend(wrong);
         }
         failed

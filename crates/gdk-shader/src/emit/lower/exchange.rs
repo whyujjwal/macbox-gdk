@@ -700,18 +700,6 @@ impl Lower<'_> {
             .product();
         let host_waves = threads.div_ceil(32);
         let i32t = self.s.t.i32;
-        let slots = match self.exchange.lockstep_slots {
-            Some(g) => g,
-            None => {
-                if !self.exchange_takes(host_waves * 4) {
-                    return Err("lockstep branch shared memory exceeds 32 KiB");
-                }
-                let arr = self.s.m.array(host_waves, i32t);
-                let g = self.s.m.global("lockstep", arr, 3);
-                self.exchange.lockstep_slots = Some(g);
-                g
-            }
-        };
         let c = self.cur;
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let ballot = |l: &mut Self, bit: V| -> V {
@@ -773,6 +761,28 @@ impl Lower<'_> {
                 (ballot(self, b), pred::NE, 0u32)
             }
         };
+        let rhs = self.s.m.i32(cmp_rhs);
+        if host_waves == 1 {
+            let bits = if lane0_only {
+                let one = self.s.m.i32(1);
+                self.s.m.bin(c, Bin::And, wave_bits, one)
+            } else {
+                wave_bits
+            };
+            return Ok(self.s.m.cmp(c, cmp_pred, bits, rhs));
+        }
+        let slots = match self.exchange.lockstep_slots {
+            Some(g) => g,
+            None => {
+                if !self.exchange_takes(host_waves * 4) {
+                    return Err("lockstep branch shared memory exceeds 32 KiB");
+                }
+                let arr = self.s.m.array(host_waves, i32t);
+                let g = self.s.m.global("lockstep", arr, 3);
+                self.exchange.lockstep_slots = Some(g);
+                g
+            }
+        };
         let flat = self.relabelled_flat();
         let (five, n, zero) = (self.s.m.i32(5), self.s.m.i32(host_waves), self.s.m.i32(0));
         let wave = self.s.m.bin(c, Bin::LShr, flat, five);
@@ -797,7 +807,6 @@ impl Lower<'_> {
         }
         // Finish all loads before the next lockstep branch or loop round stores.
         self.exchange_barrier(c);
-        let rhs = self.s.m.i32(cmp_rhs);
         Ok(self.s.m.cmp(c, cmp_pred, combined, rhs))
     }
 }
