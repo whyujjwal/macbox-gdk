@@ -300,9 +300,13 @@ type Array = *mut Instance<StatusArray>;
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
-    entries
+    let result = entries
         .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
+    if result == E_PENDING {
+        trace_pending_status(this, index);
+    }
+    result
 }
 
 /// a console title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -455,10 +459,11 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
@@ -510,6 +515,73 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Logs at most one pending status sample every five seconds, even when
+/// no worker completes. Never waits for the scheduler or logs while locked.
+fn trace_pending_status(array: Array, index: u32) {
+    use std::time::Instant;
+
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("MACBOX_DSTORAGE_PROGRESS").is_some_and(|v| v == "1"))
+        || !tracing::enabled!(tracing::Level::INFO)
+    {
+        return;
+    }
+    let Some(scheduler) = SCHEDULER.get().and_then(Option::as_ref) else {
+        return;
+    };
+    static START: OnceLock<Instant> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next
+        || NEXT.compare_exchange(next, now.saturating_add(5_000), Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+
+    const MAX_LANES: usize = 64;
+    const MAX_ENTRIES: usize = 16_384;
+    let snapshot = scheduler.lanes.try_lock().ok().map(|lanes| {
+        let mut limit = lanes.lanes.len() > MAX_LANES;
+        let mut remaining = MAX_ENTRIES;
+        let pending = lanes.lanes.iter().take(MAX_LANES).find_map(|(&id, lane)| {
+            let entries = lane.entries();
+            if entries > remaining {
+                limit = true;
+                return None;
+            }
+            remaining -= entries;
+            lane.pending_status(array, index).map(|(seq, reason)| {
+                let sizes = [
+                    lane.unsubmitted.len(),
+                    lane.held.len(),
+                    lane.reads.len(),
+                    lane.running.len(),
+                    lane.statuses.len(),
+                ];
+                (id, seq, reason, lane.capacity, lane.auto_submit, sizes)
+            })
+        });
+        (pending, limit, lanes.staged, lanes.staging, lanes.starved)
+    });
+    let array = array as usize;
+    match snapshot {
+        Some((
+            Some((lane, sequence, reason, capacity, auto_submit, [unsubmitted, held, ready, running, statuses])),
+            _, staged, staging, staging_starved,
+        )) => tracing::info!(
+            array, index, lane, ?sequence, reason, capacity, auto_submit,
+            unsubmitted, held, ready, running, statuses, staged, staging, staging_starved,
+            "dstorage: pending status"
+        ),
+        Some((None, scan_limited, staged, staging, staging_starved)) => tracing::info!(
+            array, index, scan_limited, staged, staging, staging_starved,
+            "dstorage: pending status absent from sampled queues"
+        ),
+        None => tracing::info!(array, index, "dstorage: pending status, scheduler lock unavailable"),
     }
 }
 
@@ -737,6 +809,29 @@ impl Lane {
             + self.reads.len()
             + self.statuses.len()
             + self.running.len()
+    }
+
+    fn pending_status(&self, array: Array, index: u32) -> Option<(Option<u64>, &'static str)> {
+        let matches_status = |status: &Status| status.array == array && status.index == index;
+        if let Some((&seq, _)) = self.statuses.iter().find(|(_, status)| matches_status(status)) {
+            let held = self.held.iter().find_map(|(s, command)| s.filter(|_| matches!(command, Command::Read(_))));
+            let ready = self.reads.first_key_value().map(|(&s, _)| s);
+            let running = self.running.first().copied();
+            let reason = [(held, "held_read"), (ready, "queued_read"), (running, "running_read")]
+                .into_iter()
+                .filter_map(|(s, reason)| s.filter(|&s| s < seq).map(|s| (s, reason)))
+                .min_by_key(|&(s, _)| s)
+                .map_or("no_earlier_read", |(_, reason)| reason);
+            return Some((Some(seq), reason));
+        }
+        if let Some((seq, _)) = self.held.iter().find(|(_, command)| {
+            matches!(command, Command::Status(status) if matches_status(status))
+        }) {
+            return Some((*seq, "held_status"));
+        }
+        self.unsubmitted.iter().any(|command| {
+            matches!(command, Command::Status(status) if matches_status(status))
+        }).then_some((None, "awaiting_submit"))
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -968,7 +1063,7 @@ extern "system" fn submit(this: QueueRef) {
     };
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len() + l.held.len());
-    tracing::debug!(commands = pending, "dstorage: submit");
+    tracing::debug!(lane = id, commands = pending, "dstorage: submit");
     let before = lanes.overtaken[0];
     lanes.submit(id);
     scheduler.work.notify_all();
@@ -1535,6 +1630,32 @@ mod tests {
         enqueue_status(queue, array, 0); // the second of four: no submit needed
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, pattern(64)[8..24]);
+    }
+
+    #[test]
+    fn pending_status_probe_follows_a_held_request_through_completion() {
+        let mut state = lanes(STAGING);
+        state.ordered = true;
+        state.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        let status = Status { array, index: 0 };
+        status.entry().store(E_PENDING, Ordering::Release);
+        read(&mut state, 0, PAGE_DESTINATION, 16);
+        state.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(status));
+        let sample = |state: &Lanes, index| state.lanes[&0].pending_status(array, index);
+        assert_eq!(sample(&state, 0), Some((None, "awaiting_submit")));
+        assert_eq!(sample(&state, 1), None);
+        state.submit_as(0, false);
+        assert_eq!(sample(&state, 0), Some((Some(1), "held_status")));
+        state.submit(0);
+        assert_eq!(sample(&state, 0), Some((Some(1), "queued_read")));
+        let job = state.start().unwrap();
+        assert_eq!(sample(&state, 0), Some((Some(1), "running_read")));
+        state.finish(&job, Ok(()));
+        assert_eq!(sample(&state, 0), None);
+        assert_eq!(status_result(array, 0), S_OK);
+        release(array);
     }
 
     /// Lanes without workers: what `start` picks, and when statuses land.

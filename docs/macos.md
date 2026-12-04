@@ -84,6 +84,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 | `MACBOX_TRACE_READFILE=1` | In a diagnostics build, trace overlapped reads and MacBox's internal waits by request ID. Enable the `gdk_hle::read_file` target with `MACBOX_LOG=info,gdk_hle::read_file=debug`. |
+| `MACBOX_DSTORAGE_PROGRESS=1` | Sample a pending DirectStorage status and its queue at most every five seconds. Enable the `gdk_hle::modules::dstorage=info` log target. |
 
 ## Controllers
 
