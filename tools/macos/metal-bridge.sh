@@ -743,6 +743,7 @@ static void make_resident(id<MTLAllocation> allocation)
 
 static void mfx_fg_init(void);
 static int present_probe_mode;
+static int upscale_producer_trace_enabled;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -777,6 +778,8 @@ static NTSTATUS init(void *p)
             const char *probe = getenv("MACBOX_METAL_PRESENT_PROBE");
             if (probe && (!strcmp(probe, "1") || !strcmp(probe, "2")))
                 present_probe_mode = probe[0] - '0';
+            const char *trace = getenv("MACBOX_METAL_UPSCALE_PRODUCERS");
+            upscale_producer_trace_enabled = trace && strcmp(trace, "1") == 0;
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1498,11 +1501,12 @@ static void probe_report(const char *stage, const char *key, u64 sequence,
                          struct probe_plane plane, const uint8_t *samples)
 {
     unsigned low[] = {15, 15, 15}, high[] = {0, 0, 0};
-    unsigned nonzero = 0, non_dark = 0, opaque = 0, invalid = 0;
+    unsigned nonzero = 0, non_dark = 0, alpha_nonzero = 0, opaque = 0, invalid = 0;
     for (unsigned i = 0; i < PROBE_POINTS; ++i) {
         float rgba[4];
         probe_pixel(plane, samples + i * PROBE_STRIDE, rgba);
         int any_nonzero = 0, any_non_dark = 0, bad = !isfinite(rgba[3]);
+        alpha_nonzero += isfinite(rgba[3]) && rgba[3] != 0.0f;
         opaque += isfinite(rgba[3]) && rgba[3] >= 240.0f / 255.0f;
         for (unsigned c = 0; c < 3; ++c) {
             if (!isfinite(rgba[c])) {
@@ -1521,10 +1525,10 @@ static void probe_report(const char *stage, const char *key, u64 sequence,
     }
     fprintf(stderr,
             "macbox_metal: %s probe %s=%llu plane=%s format=%lu size=%lux%lu samples=%u "
-            "rgb_min_4bit=%u,%u,%u rgb_max_4bit=%u,%u,%u nonzero=%u non_dark=%u opaque=%u invalid=%u%s\n",
+            "rgb_min_4bit=%u,%u,%u rgb_max_4bit=%u,%u,%u nonzero=%u non_dark=%u alpha_nonzero=%u opaque=%u invalid=%u%s\n",
             stage, key, (unsigned long long)sequence, plane.kind, (unsigned long)plane.format,
             (unsigned long)plane.width, (unsigned long)plane.height, PROBE_POINTS,
-            low[0], low[1], low[2], high[0], high[1], high[2], nonzero, non_dark, opaque, invalid,
+            low[0], low[1], low[2], high[0], high[1], high[2], nonzero, non_dark, alpha_nonzero, opaque, invalid,
             plane.packed_rgb9e5 ? " encoding=rgb9e5" : "");
 }
 
@@ -1539,8 +1543,8 @@ static int probe_due(u64 *next_ns)
 // Under submit_lock, after the producer has updated fence. Chain the copy
 // on that fence so a later submission cannot overwrite a sampled texture
 // before the blit completes. The CPU reads only successfully completed work.
-static void probe_textures(id<MTLCommandBuffer> commands, const char *stage, const char *key, u64 sequence,
-                           const struct probe_input *inputs, unsigned count)
+static int probe_textures(id<MTLCommandBuffer> commands, const char *stage, const char *key, u64 sequence,
+                          const struct probe_input *inputs, unsigned count, id<MTLFence> render_fence)
 {
     struct { struct probe_plane planes[PROBE_MAX_PLANES]; } readback = {0};
     id<MTLBuffer> buffer = nil;
@@ -1570,9 +1574,10 @@ static void probe_textures(id<MTLCommandBuffer> commands, const char *stage, con
             if (!blit) {
                 fprintf(stderr, "macbox_metal: %s probe %s=%llu status=readback_unavailable\n",
                         stage, key, (unsigned long long)sequence);
-                return;
+                return 0;
             }
             [blit waitForFence:fence];
+            if (render_fence) [blit waitForFence:render_fence];
         }
         [retained addObject:texture];
         readback.planes[i] = (struct probe_plane){kind, texture.width, texture.height, format, packed_rgb9e5};
@@ -1585,7 +1590,7 @@ static void probe_textures(id<MTLCommandBuffer> commands, const char *stage, con
            destinationBytesPerRow:PROBE_STRIDE destinationBytesPerImage:0];
         }
     }
-    if (!blit) return;
+    if (!blit) return 0;
     [blit updateFence:fence];
     [blit endEncoding];
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -1600,6 +1605,7 @@ static void probe_textures(id<MTLCommandBuffer> commands, const char *stage, con
                 probe_report(stage, key, sequence, readback.planes[i], bytes + i * PROBE_POINTS * PROBE_STRIDE);
         }
     }];
+    return 1;
 }
 
 static void present_probe(id<MTLCommandBuffer> commands, u64 frame, id<MTLTexture> source,
@@ -1612,7 +1618,7 @@ static void present_probe(id<MTLCommandBuffer> commands, u64 frame, id<MTLTextur
         {overlay, "overlay", {0, 0, overlay.width, overlay.height}, 0},
         {target, "drawable", drawable_area, 0},
     };
-    probe_textures(commands, "present", "frame", frame, inputs, present_probe_mode == 2 ? 3 : 2);
+    probe_textures(commands, "present", "frame", frame, inputs, present_probe_mode == 2 ? 3 : 2, nil);
 }
 
 enum upscale_probe_stage { PROBE_TEMPORAL, PROBE_SPATIAL, PROBE_BILINEAR, PROBE_UPSCALE_STAGES };
@@ -1631,7 +1637,154 @@ static void upscale_probe(id<MTLCommandBuffer> commands, const char *stage, u64 
         {input, "input", {0, 0, MIN(in_w, input.width), MIN(in_h, input.height)}, 0},
         {output, "output", {0, 0, MIN(out_w, output.width), MIN(out_h, output.height)}, packed_rgb9e5},
     };
-    probe_textures(commands, stage, "serial", serial, inputs, 2);
+    probe_textures(commands, stage, "serial", serial, inputs, 2, nil);
+}
+
+// Producer traces cover at most two seconds between upscales, once every five
+// seconds, with bounded metadata and sampling. submit_lock protects this state.
+enum { PRODUCER_MAX_EVENTS = 16, PRODUCER_MAX_SAMPLES = 6 };
+static struct {
+    u64 window, expires_ns;
+    NSUInteger width, height;
+    unsigned events, samples, omitted;
+} producer_trace;
+static __weak id<MTLTexture> producer_trace_target;
+static u64 producer_next_ns, producer_next_window, producer_next_event;
+
+struct producer_pass {
+    u64 window, event, serial, word, initial_draws;
+    unsigned slot;
+    MTLLoadAction load;
+    MTLStoreAction store;
+    int clear_rgb_zero, clear_alpha_zero, sample;
+};
+
+static int producer_take_budget(unsigned *used, unsigned limit)
+{
+    if (*used >= limit) return 0;
+    ++*used;
+    return 1;
+}
+
+// Attachment and resolve operands can name texture views. Compare the root
+// texture and its subresource, not a view's transient object address.
+static id<MTLTexture> producer_base_texture(id<MTLTexture> texture, NSUInteger *level, NSUInteger *slice)
+{
+    for (id<MTLTexture> parent = texture.parentTexture; parent; parent = texture.parentTexture) {
+        *level += texture.parentRelativeLevel;
+        *slice += texture.parentRelativeSlice;
+        texture = parent;
+    }
+    return texture;
+}
+
+static int producer_matches(id<MTLTexture> texture, NSUInteger level, NSUInteger slice)
+{
+    if (!producer_trace.window || !texture || level != 0 || slice != 0) return 0;
+    id<MTLTexture> target = producer_trace_target;
+    if (!target || producer_base_texture(texture, &level, &slice) != target || level != 0 || slice != 0) return 0;
+    return now_ns() <= producer_trace.expires_ns;
+}
+
+static u64 producer_event(void)
+{
+    if (!producer_take_budget(&producer_trace.events, PRODUCER_MAX_EVENTS)) {
+        producer_trace.omitted++;
+        return 0;
+    }
+    return ++producer_next_event;
+}
+
+static void producer_note(const char *operation, id<MTLTexture> texture, NSUInteger level, NSUInteger slice,
+                          u64 serial, u64 word)
+{
+    if (!producer_matches(texture, level, slice)) return;
+    u64 event = producer_event();
+    if (!event) return;
+    fprintf(stderr, "macbox_metal: upscale producer window=%llu event=%llu serial=%llu word=%llu op=%s writes_base=1\n",
+            (unsigned long long)producer_trace.window, (unsigned long long)event,
+            (unsigned long long)serial, (unsigned long long)word, operation);
+}
+
+static struct producer_pass producer_prepare_pass(MTLRenderPassColorAttachmentDescriptor *attachment,
+                                                  unsigned slot, u64 serial, u64 word, u64 draws)
+{
+    u64 event = producer_event();
+    if (!event) return (struct producer_pass){0};
+    MTLClearColor clear = attachment.clearColor;
+    return (struct producer_pass){
+        .window = producer_trace.window, .event = event, .serial = serial, .word = word, .initial_draws = draws,
+        .slot = slot, .load = attachment.loadAction, .store = attachment.storeAction,
+        .clear_rgb_zero = clear.red == 0.0 && clear.green == 0.0 && clear.blue == 0.0,
+        .clear_alpha_zero = clear.alpha == 0.0,
+        .sample = attachment.storeAction == MTLStoreActionStore && producer_take_budget(&producer_trace.samples, PRODUCER_MAX_SAMPLES),
+    };
+}
+
+static int producer_sample(id<MTLCommandBuffer> commands, u64 event, const char *kind, id<MTLFence> render_fence)
+{
+    id<MTLTexture> texture = producer_trace_target;
+    struct probe_input input = {texture, kind, {0, 0, producer_trace.width, producer_trace.height},
+                                texture.pixelFormat == MTLPixelFormatR32Uint};
+    return probe_textures(commands, "upscale producer", "event", event, &input, 1, render_fence);
+}
+
+static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass pass, u64 draws, id<MTLBuffer> visibility)
+{
+    const char *load = pass.load == MTLLoadActionClear ? "clear" : pass.load == MTLLoadActionLoad ? "load" : "dontcare";
+    const char *store = pass.store == MTLStoreActionStore ? "store" : "dontcare";
+    fprintf(stderr, "macbox_metal: upscale producer window=%llu event=%llu serial=%llu word=%llu op=render slot=%u "
+                    "load=%s store=%s clear_rgb_zero=%d clear_alpha_zero=%d draws=%llu sampled=%d\n",
+            (unsigned long long)pass.window, (unsigned long long)pass.event, (unsigned long long)pass.serial,
+            (unsigned long long)pass.word, pass.slot, load, store, pass.load == MTLLoadActionClear && pass.clear_rgb_zero,
+            pass.load == MTLLoadActionClear && pass.clear_alpha_zero, (unsigned long long)(draws - pass.initial_draws), pass.sample);
+    if (visibility) {
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status != MTLCommandBufferStatusCompleted) return;
+            u64 result;
+            memcpy(&result, visibility.contents, sizeof(result));
+            fprintf(stderr, "macbox_metal: upscale producer event=%llu visible_samples=%d\n",
+                    (unsigned long long)pass.event, result != 0);
+        }];
+    }
+    return pass.sample && producer_sample(commands, pass.event, "post_render", rfence);
+}
+
+static int producer_close(id<MTLCommandBuffer> commands, u64 serial, u64 word)
+{
+    u64 event = ++producer_next_event;
+    fprintf(stderr, "macbox_metal: upscale producer window=%llu event=%llu serial=%llu word=%llu op=pre_upscale "
+                    "events=%u samples=%u omitted=%u\n",
+            (unsigned long long)producer_trace.window, (unsigned long long)event, (unsigned long long)serial,
+            (unsigned long long)word, producer_trace.events, producer_trace.samples, producer_trace.omitted);
+    int encoded = producer_sample(commands, event, "pre_upscale", rfence_armed ? rfence : nil);
+    producer_trace.window = 0;
+    producer_trace_target = nil;
+    return encoded;
+}
+
+static void producer_arm(id<MTLTexture> texture, NSUInteger width, NSUInteger height, u64 serial)
+{
+    u64 now = now_ns();
+    if (producer_trace.window && now > producer_trace.expires_ns) {
+        fprintf(stderr, "macbox_metal: upscale producer window=%llu status=expired events=%u omitted=%u\n",
+                (unsigned long long)producer_trace.window, producer_trace.events, producer_trace.omitted);
+        producer_trace.window = 0;
+        producer_trace_target = nil;
+    }
+    if (producer_trace.window || texture.textureType != MTLTextureType2D || !width || !height) return;
+    NSUInteger level = 0, slice = 0;
+    id<MTLTexture> root = producer_base_texture(texture, &level, &slice);
+    if (level != 0 || slice != 0 || root.textureType != MTLTextureType2D || !probe_due(&producer_next_ns)) return;
+    producer_trace_target = root;
+    producer_trace.window = ++producer_next_window;
+    producer_trace.expires_ns = now + 2000000000ull;
+    producer_trace.width = MIN(width, root.width);
+    producer_trace.height = MIN(height, root.height);
+    producer_trace.events = producer_trace.samples = producer_trace.omitted = 0;
+    fprintf(stderr, "macbox_metal: upscale producer window=%llu serial=%llu op=arm texture=%p base=%p format=%lu size=%lux%lu\n",
+            (unsigned long long)producer_trace.window, (unsigned long long)serial, (__bridge void *)texture, (__bridge void *)root,
+            (unsigned long)root.pixelFormat, (unsigned long)producer_trace.width, (unsigned long)producer_trace.height);
 }
 
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
@@ -3604,6 +3757,8 @@ static NTSTATUS submit(void *p)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        struct producer_pass traced_pass = {0};
+        id<MTLBuffer> traced_visibility = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
@@ -3684,7 +3839,28 @@ static NTSTATUS submit(void *p)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
-#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { \
+            [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; \
+            render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); \
+            if (traced_pass.event) { \
+                if (producer_end_pass(commands, traced_pass, st_draw + st_mesh + st_irc, traced_visibility)) { \
+                    rfence_armed = 0; render_barrier_pending = 0; \
+                } \
+                traced_pass = (struct producer_pass){0}; \
+                traced_visibility = nil; \
+            } \
+        }
+#define TRACE_UPSCALE_SOURCE(texture, width, height) do { \
+            if (__builtin_expect(upscale_producer_trace_enabled, 0)) { \
+                if (producer_matches(texture, 0, 0)) { \
+                    END_COMPUTE END_BLIT END_RENDER \
+                    if (producer_close(commands, last_serial + 1, at)) { \
+                        cb_encoded = 1; rfence_armed = 0; render_barrier_pending = 0; \
+                    } \
+                } \
+                producer_arm(texture, width, height, last_serial + 1); \
+            } \
+        } while (0)
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= GPROF_MAX_SAMPLES && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -4320,6 +4496,17 @@ static NTSTATUS submit(void *p)
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
+                    if (__builtin_expect(upscale_producer_trace_enabled, 0) && !traced_pass.event
+                        && producer_matches(ct, d.level, d.slice)) {
+                        traced_pass = producer_prepare_pass(d, (unsigned)i, last_serial + 1, at, st_draw + st_mesh + st_irc);
+                        if (traced_pass.sample) {
+                            traced_visibility = [device newBufferWithLength:sizeof(u64) options:MTLResourceStorageModeShared];
+                            if (traced_visibility) {
+                                memset(traced_visibility.contents, 0, sizeof(u64));
+                                pass.visibilityResultBuffer = traced_visibility;
+                            }
+                        }
+                    }
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
@@ -4369,6 +4556,7 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (traced_visibility) [render setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
                 st_renc++;
                 cb_encoded = 1;
                 RESET_RENDER_CACHE();
@@ -4525,6 +4713,8 @@ static NTSTATUS submit(void *p)
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
+                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                    producer_note("upload", OBJ(o[4]), o[5], o[6], last_serial + 1, at);
                 break;
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
@@ -4533,6 +4723,8 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
+                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                    producer_note("copy", OBJ(o[9]), o[11], o[10], last_serial + 1, at);
                 break;
             case K_DOWNLOAD:
                 if (len != 14) { ok = 0; break; }
@@ -4755,6 +4947,7 @@ static NTSTATUS submit(void *p)
                 id<MTLComputePipelineState> pipeline = spatial_upscale_pipeline(dst_rgb9e5);
                 if (!pipeline) { ok = 0; break; }
                 uint32_t sizes[] = { (uint32_t)o[2], (uint32_t)o[3], (uint32_t)o[4], (uint32_t)o[5] };
+                TRACE_UPSCALE_SOURCE(src_tex, sizes[0], sizes[1]);
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:pipeline];
@@ -4830,6 +5023,7 @@ static NTSTATUS submit(void *p)
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
                 }
+                TRACE_UPSCALE_SOURCE(color_tex, in_w, in_h);
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]
@@ -5337,6 +5531,8 @@ static NTSTATUS submit(void *p)
                     GPROF_TAG(4);
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     compute_dirty = 0;
+                    if (__builtin_expect(upscale_producer_trace_enabled, 0) && mode <= 3)
+                        producer_note("clear_uav", OBJ(o[1]), 0, 0, last_serial + 1, at);
                 }
                 break;
             }
@@ -5389,6 +5585,8 @@ static NTSTATUS submit(void *p)
                                 toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
                         destinationOrigin:MTLOriginMake(0, 0, 0)];
                     GPROF_TAG(2);
+                    if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                        producer_note("resolve_copy", dst_t, dlvl, dslc, last_serial + 1, at);
                     break;
                 }
                 if (dst_t.sampleCount != 1 || !(src_t.usage & MTLTextureUsageRenderTarget)) break;
@@ -5501,6 +5699,8 @@ static NTSTATUS submit(void *p)
                         destinationOrigin:MTLOriginMake(0, 0, 0)];
                     GPROF_TAG(2);
                 }
+                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                    producer_note("resolve", dst_t, dlvl, dslc, last_serial + 1, at);
                 break;
             }
             default:
@@ -5521,6 +5721,7 @@ static NTSTATUS submit(void *p)
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
+#undef TRACE_UPSCALE_SOURCE
 #undef FLUSH_PRE_MFX
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
