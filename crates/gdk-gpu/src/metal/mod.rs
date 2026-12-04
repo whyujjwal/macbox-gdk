@@ -288,7 +288,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let fragment_color_exports = if self.producer_metadata {
-            fragment.map_or([0; 8], |dxil| gdk_shader::emit::pixel_color_exports(dxil).unwrap_or([u8::MAX; 8]))
+            fragment.map_or([0; 8], |dxil| crate::pipeline::color_exports::pixel_color_exports(dxil).unwrap_or([u8::MAX; 8]))
         } else {
             [u8::MAX; 8]
         };
