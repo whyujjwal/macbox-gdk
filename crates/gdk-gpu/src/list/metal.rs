@@ -2046,6 +2046,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
     {
         return false;
     }
+    crate::resource::log_metal_upscale_input("bilinear", src, &source);
     with(list, |r| {
         r.flush_clears_for(src);
         r.flush_clears_for(dst);
@@ -2103,6 +2104,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             "MetalFX upscaling first dispatch"
         );
     });
+    crate::resource::log_metal_upscale_input("fidelityfx", desc.color, &color);
     with(list, |r| {
         r.flush_clears_for(desc.color);
         if depth.is_some() { r.flush_clears_for(desc.depth); }

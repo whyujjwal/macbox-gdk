@@ -2772,24 +2772,17 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
 /// shortcut: same start and shape only (as `alias_source`).
 #[cfg(windows)]
 fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| crate::switch::on("MACBOX_PLACED_TWIN")) || desc.layout != 0 {
         return None;
     }
     let key = memory_key(address, desc)?;
     let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
-    let twin = map.get(&address)?.iter().map(|&r| r as This).find(|&r| {
-        let a = &resource(r).desc;
-        a.flags & WRITTEN != 0
-            && a.dimension == desc.dimension
-            && (a.width, a.height, a.depth_or_array_size) == (desc.width, desc.height, desc.depth_or_array_size)
-            && a.sample_count.max(1) == desc.sample_count.max(1)
-            && element(a.format).is_some()
-            && element(a.format) == element(desc.format)
-            && mip_count(desc) <= mip_count(a)
-            && memory_key(address, a) != Some(key)
-    })?;
+    let twin = map
+        .get(&address)?
+        .iter()
+        .map(|&r| r as This)
+        .find(|&r| written_twin_candidate(key, desc, &resource(r).desc))?;
     let a = resource(twin).desc;
     drop(map);
     static SEEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2808,6 +2801,117 @@ fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
         }
     }
     Some(twin)
+}
+
+#[cfg(windows)]
+fn written_twin_candidate(key: MemoryKey, desc: &ResourceDesc, candidate: &ResourceDesc) -> bool {
+    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
+    candidate.flags & WRITTEN != 0
+        && candidate.dimension == desc.dimension
+        && (candidate.width, candidate.height, candidate.depth_or_array_size)
+            == (desc.width, desc.height, desc.depth_or_array_size)
+        && candidate.sample_count.max(1) == desc.sample_count.max(1)
+        && element(candidate.format) == Some(key.element)
+        && mip_count(desc) <= mip_count(candidate)
+        && memory_key(key.address, candidate) != Some(key)
+}
+
+/// Reports the scaler's input resource and potential producer aliases without
+/// creating textures or changing the selected view.
+#[cfg(windows)]
+pub(crate) fn log_metal_upscale_input(origin: &str, this: This, texture: &crate::metal::texture::MetalTexture) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !*ENABLED.get_or_init(|| crate::switch::on("MACBOX_METAL_UPSCALE_PROVENANCE"))
+        || !tracing::enabled!(target: "gdk_gpu::metal", tracing::Level::INFO)
+    {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let Some((base, desc)) = texture_memory(this) else { return };
+    let address = base as u64;
+    let key = memory_key(address, &desc);
+    let frame = crate::frame::current();
+    let recorded_write = |t: &crate::metal::texture::MetalTexture| {
+        let write = t.written.load(Relaxed);
+        (write != u64::MAX).then_some(write)
+    };
+    let mut vm = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries the process's page table without reading the texture.
+    let queried = unsafe { VirtualQuery(base.cast(), &mut vm, std::mem::size_of_val(&vm)) } != 0;
+    // Copy live descriptions while Resource::drop cannot remove them.
+    let (registered_at_base, candidates) = {
+        let map = TEXTURES_AT.read().unwrap_or_else(|e| e.into_inner());
+        let resources = map.get(&address).map_or(&[][..], Vec::as_slice);
+        let candidates: Vec<_> = resources
+            .iter()
+            .copied()
+            .filter(|&candidate| candidate != this as usize)
+            .map(|candidate| {
+                let desc = resource(candidate as This).desc;
+                (candidate, desc)
+            })
+            .take(12)
+            .collect();
+        (resources.len(), candidates)
+    };
+    tracing::info!(
+        target: "gdk_gpu::metal",
+        origin,
+        frame,
+        resource = format_args!("{:#x}", this as usize),
+        guest_base = format_args!("{address:#x}"),
+        allocation_base = format_args!("{:#x}", vm.AllocationBase as usize),
+        region_base = format_args!("{:#x}", vm.BaseAddress as usize),
+        region_size = vm.RegionSize,
+        vm_state = vm.State,
+        vm_type = vm.Type,
+        vm_queried = queried,
+        metal_handle = format_args!("{:#x}", texture.handle),
+        metal_format = texture.format,
+        recorded_write_frame = ?recorded_write(texture),
+        format = desc.format,
+        layout = desc.layout,
+        swizzle = ?key.map(|k| k.swizzle),
+        flags = format_args!("{:#x}", desc.flags),
+        shape = ?(desc.width, desc.height, desc.depth_or_array_size, mip_count(&desc)),
+        registered_at_base,
+        candidates_reported = candidates.len(),
+        "metal upscale input provenance"
+    );
+    for (candidate, candidate_desc) in candidates {
+        let cached = crate::metal::texture::cached_texture(address as usize, &candidate_desc);
+        let candidate_key = memory_key(address, &candidate_desc);
+        tracing::info!(
+            target: "gdk_gpu::metal",
+            origin,
+            frame,
+            guest_base = format_args!("{address:#x}"),
+            resource = format_args!("{candidate:#x}"),
+            format = candidate_desc.format,
+            layout = candidate_desc.layout,
+            swizzle = ?candidate_key.map(|k| k.swizzle),
+            flags = format_args!("{:#x}", candidate_desc.flags),
+            shape = ?(candidate_desc.width, candidate_desc.height, candidate_desc.depth_or_array_size, mip_count(&candidate_desc)),
+            same_memory_key = candidate_key.is_some() && candidate_key == key,
+            placed_twin_candidate = desc.layout == 0 && key.is_some_and(|k| written_twin_candidate(k, &desc, &candidate_desc)),
+            cached_metal_handle = ?cached.as_ref().map(|t| format!("{:#x}", t.handle)),
+            recorded_write_frame = ?cached.as_deref().and_then(recorded_write),
+            "metal upscale input alias"
+        );
+    }
 }
 
 /// mac: whether [`texture_at`] finds a resource for `address` and `desc`

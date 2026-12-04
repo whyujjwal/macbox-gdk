@@ -1030,12 +1030,23 @@ pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>>
     texture_of(memory as usize, &desc)
 }
 
-fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+fn texture_key(memory: usize, desc: &ResourceDesc) -> Option<(MemoryKey, u64)> {
     let class = match pixel(desc) {
         f if format::compressed(f) => format::view_class(f),
         _ => 0,
     };
-    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    Some((crate::resource::memory_key(memory as u64, desc)?, class))
+}
+
+/// Looks up an existing texture without creating it or changing its usage.
+pub(crate) fn cached_texture(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    let key = texture_key(memory, desc)?;
+    let map = texture_shard(memory).read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&key).cloned()
+}
+
+fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    let key = texture_key(memory, desc)?;
     let needed = usage_for(desc);
     let shard = texture_shard(memory);
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
