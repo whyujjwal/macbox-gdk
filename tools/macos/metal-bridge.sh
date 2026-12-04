@@ -1709,7 +1709,7 @@ struct producer_draw_counts { u64 direct, mesh, indirect; };
 
 enum { PRODUCER_INDIRECT_JOBS = 32, PRODUCER_INDIRECT_RECORDS_PER_JOB = 4 };
 struct producer_indirect_job {
-    NSUInteger offset;
+    NSUInteger offset, stats_offset;
     unsigned records, kind;
 };
 
@@ -1842,7 +1842,8 @@ static int producer_sample_indirect(id<MTLCommandBuffer> commands, const struct 
     if (!pass->indirect_jobs || !scratch) return 0;
     // Use private readback storage. The clamp scratch can be reused as soon
     // as the GPU signals completion, before the CPU completion handler runs.
-    const NSUInteger job_bytes = 32 * PRODUCER_INDIRECT_RECORDS_PER_JOB;
+    const NSUInteger record_bytes = 32 * PRODUCER_INDIRECT_RECORDS_PER_JOB;
+    const NSUInteger job_bytes = record_bytes + 16;
     id<MTLBuffer> readback = [device newBufferWithLength:pass->indirect_jobs * job_bytes options:MTLResourceStorageModeShared];
     if (!readback) return 0;
     id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
@@ -1853,6 +1854,8 @@ static int producer_sample_indirect(id<MTLCommandBuffer> commands, const struct 
         struct producer_indirect_job job = pass->jobs[i];
         NSUInteger bytes = job.records * (job.kind >= 4 ? 32 : 20);
         [copy copyFromBuffer:scratch sourceOffset:job.offset toBuffer:readback destinationOffset:i * job_bytes size:bytes];
+        if (job.stats_offset)
+            [copy copyFromBuffer:scratch sourceOffset:job.stats_offset toBuffer:readback destinationOffset:i * job_bytes + record_bytes size:16];
     }
     [copy updateFence:fence];
     [copy endEncoding];
@@ -1861,10 +1864,18 @@ static int producer_sample_indirect(id<MTLCommandBuffer> commands, const struct 
         if (done.status != MTLCommandBufferStatusCompleted) return;
         const uint8_t *bytes = readback.contents;
         unsigned examined[6] = {0}, runnable[6] = {0};
+        u64 submitted[6] = {0}, active[6] = {0}, nonempty[6] = {0}, budget_zeroed[6] = {0};
         for (unsigned i = 0; i < sampled.indirect_jobs; ++i) {
             struct producer_indirect_job job = sampled.jobs[i];
             unsigned geometry = job.kind >= 4;
             const uint32_t *row = (const uint32_t *)(bytes + i * job_bytes);
+            if (job.stats_offset) {
+                const uint32_t *stats = (const uint32_t *)(bytes + i * job_bytes + record_bytes);
+                submitted[job.kind] += stats[0];
+                active[job.kind] += stats[1];
+                nonempty[job.kind] += stats[2];
+                budget_zeroed[job.kind] += stats[3];
+            }
             for (unsigned record = 0; record < job.records; record++, row += geometry ? 8 : 5) {
                 ++examined[job.kind];
                 if (geometry ? (row[5] && row[6] && row[7]) : (row[0] && row[1] && (job.kind != 3 || row[2])))
@@ -1875,6 +1886,10 @@ static int producer_sample_indirect(id<MTLCommandBuffer> commands, const struct 
             if (examined[kind]) fprintf(stderr,
                 "macbox_metal: upscale producer indirect event=%llu kind=%u sampled_records=%u runnable_records=%u\n",
                 (unsigned long long)sampled.event, kind, examined[kind], runnable[kind]);
+            if (submitted[kind]) fprintf(stderr,
+                "macbox_metal: upscale producer clamp event=%llu kind=%u records=%llu active=%llu nonempty=%llu budget_zeroed=%llu\n",
+                (unsigned long long)sampled.event, kind, (unsigned long long)submitted[kind],
+                (unsigned long long)active[kind], (unsigned long long)nonempty[kind], (unsigned long long)budget_zeroed[kind]);
         }
     }];
     return 1;
@@ -3353,7 +3368,7 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, stats_off;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
@@ -3365,6 +3380,9 @@ static const char *CLAMP_SOURCE =
     "    threadgroup uint costs[64];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
     "    uint words = r.kind >= 4 ? 8u : 5u;\n"
+    "#ifdef MACBOX_CLAMP_STATS\n"
+    "    uint nonempty = 0, budget_zeroed = 0;\n"
+    "#endif\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
@@ -3380,6 +3398,10 @@ static const char *CLAMP_SOURCE =
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
     "            uint spent = 0;\n"
     "            for (uint i = 0; i < 64; i++) {\n"
+    "#ifdef MACBOX_CLAMP_STATS\n"
+    "                nonempty += costs[i] != 0;\n"
+    "                budget_zeroed += costs[i] > left;\n"
+    "#endif\n"
     "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
     "            }\n"
     "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
@@ -3390,6 +3412,12 @@ static const char *CLAMP_SOURCE =
     "            if (r.kind >= 4) { d[5] = 0; d[6] = 0; d[7] = 0; }\n"
     "        }\n"
     "    }\n"
+    "#ifdef MACBOX_CLAMP_STATS\n"
+    "    if (lane == 0 && r.stats_off) {\n"
+    "        device uint4 *stats = (device uint4 *)(dest_base + r.stats_off);\n"
+    "        stats[0] = uint4(r.records, walked, nonempty, budget_zeroed);\n"
+    "    }\n"
+    "#endif\n"
     "}\n";
 
 // Compute kernels that sync a depth/stencil texture with its compute-writable twin
@@ -3857,7 +3885,12 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        MTLCompileOptions *options = nil;
+        if (producer_probe_indirect) {
+            options = [MTLCompileOptions new];
+            options.preprocessorMacros = @{@"MACBOX_CLAMP_STATS": @1};
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:options error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "macbox_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -3868,7 +3901,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, stats_off;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
@@ -4167,6 +4200,11 @@ static NTSTATUS submit(void *p)
         static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16];
         static u64 scratch_serial[32];
         static __strong id<MTLBuffer> scratch_buf[32];
+        u64 clamp_stats_base = 0;
+        if (producer_probe_indirect && scratch_bytes < UINT32_MAX && indirect <= (UINT32_MAX - scratch_bytes) / 16) {
+            clamp_stats_base = scratch_bytes;
+            scratch_bytes += 16 * indirect;
+        }
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
@@ -4331,7 +4369,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .stats_off = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -4407,7 +4445,9 @@ static NTSTATUS submit(void *p)
                     NSUInteger bytes = sampled * (o[0] >= 4 ? 32 : 20);
                     if (off <= scratch.length && bytes <= scratch.length - off) {
                         traced_pass.jobs[traced_pass.indirect_jobs++] =
-                            (struct producer_indirect_job){off, sampled, (unsigned)o[0]};
+                            (struct producer_indirect_job){
+                                off, clamp_stats_base ? clamp_stats_base + k * 16 : 0, sampled, (unsigned)o[0],
+                            };
                     }
                 }
                 if (o[0] == 4 || o[0] == 5) {
@@ -4564,7 +4604,7 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .stats_off = clamp_stats_base ? (uint32_t)(clamp_stats_base + k * 16) : 0,
                                     };
                                     clamped_at[k] = out_off;
                                 }

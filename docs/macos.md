@@ -71,7 +71,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_PRESENT_PROBE=1\|2` | Log coarse RGB ranges and non-dark sample counts from native present and each upscaler’s color input and output at most every five seconds. Mode `2` also reads the composited drawable and disables its framebuffer-only optimization. Reads RGBA8, BGRA8, RGBA16Float, and RGB9E5. |
 | `MACBOX_METAL_UPSCALE_PROVENANCE=1` | Log the native upscaler input’s guest allocation, Metal handle, and same-address texture candidates. Recorded write frames describe command recording and may omit shader UAV writes. |
 | `MACBOX_METAL_UPSCALE_PRODUCERS=1\|2` | Trace render passes and explicit writes to the native upscaler’s input. Mode `1` samples color and visibility. Mode `2` logs draw types, fragment color exports, target write masks, and blending without adding GPU work. |
-| `MACBOX_METAL_PRODUCER_INDIRECT=1` | In producer trace mode `1`, sample the clamped indirect arguments for up to 32 commands per sampled pass and count the records with work to issue. |
+| `MACBOX_METAL_PRODUCER_INDIRECT=1` | In producer trace mode `1`, sample indirect work before and after the clamp budget for up to 32 commands per sampled pass. |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |
