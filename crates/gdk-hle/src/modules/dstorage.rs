@@ -898,6 +898,10 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    queue_command(scheduler, id, command);
+}
+
+fn queue_command(scheduler: &Scheduler, id: u64, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
@@ -907,6 +911,8 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
+        // A forced submit can retire status entries without waking a worker.
+        // Recheck capacity before waiting for a read to finish.
         // Full with reads held for a Submit the title cannot make while it
         // waits here: they go now, page lists as they are.
         if !lane.held.is_empty() {
@@ -916,6 +922,7 @@ fn queue(this: QueueRef, command: Command) {
             }
             lanes.submit(id);
             scheduler.work.notify_all();
+            continue;
         } else if !lane.auto_submit && !lane.unsubmitted.is_empty() {
             // mac: full of requests that wait for a Submit the title cannot
             // make while it waits here (`MACBOX_DSTORAGE_OPTIONS`).
@@ -925,6 +932,7 @@ fn queue(this: QueueRef, command: Command) {
             }
             lanes.submit(id);
             scheduler.work.notify_all();
+            continue;
         }
         lanes = scheduler
             .finished
@@ -1556,6 +1564,91 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         lane.unsubmitted.push(Command::Read(r));
+    }
+
+    fn manual_queue(capacity: u16) -> Scheduler {
+        let mut state = lanes(STAGING);
+        let mut lane = Lane::new(0, capacity);
+        lane.auto_submit = false;
+        state.lanes.insert(0, lane);
+        Scheduler {
+            lanes: Mutex::new(state),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn full_queue_reuses_slots_freed_synchronously_by_submit() {
+        let scheduler = manual_queue(4);
+        let outcomes = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let scheduler = &scheduler;
+            scope.spawn(move || {
+                let array = status_array(4).cast::<Instance<StatusArray>>();
+                for index in 0..4 {
+                    add_ref_instance(array);
+                    let status = Status { array, index };
+                    status.entry().store(E_PENDING, Ordering::Release);
+                    queue_command(scheduler, 0, Command::Status(status));
+                }
+                let results = std::array::from_fn(|index| status_result(array, index as u32));
+                release(array);
+                let _ = send.send(results);
+            });
+            let outcomes = receive.recv_timeout(Duration::from_secs(2));
+            if outcomes.is_err() {
+                scheduler.lock().lanes.remove(&0);
+                scheduler.finished.notify_all();
+            }
+            outcomes
+        });
+        assert_eq!(
+            outcomes.expect("submit freed slots without a worker completion"),
+            [S_OK, S_OK, S_OK, E_PENDING],
+        );
+    }
+
+    #[test]
+    fn full_queue_waits_for_a_read_to_finish() {
+        let scheduler = manual_queue(2);
+        read(&mut scheduler.lock(), 0, 0, 16);
+        let (status, finished) = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let scheduler = &scheduler;
+            scope.spawn(move || {
+                let next = request(0, std::ptr::null_mut(), 32, std::ptr::null(), 0, 32);
+                queue_command(scheduler, 0, Command::Read(next));
+                let _ = send.send(());
+            });
+            // The enqueuer submits the first read, then yields the scheduler
+            // lock until a worker finishes it. Run that completion by hand.
+            let (mut lanes, _) = scheduler
+                .work
+                .wait_timeout_while(scheduler.lock(), Duration::from_secs(2), |state| {
+                    state.lanes[&0].reads.is_empty()
+                })
+                .unwrap();
+            let status = lanes.start().map(|job| {
+                let still_full = lanes.lanes[&0].unsubmitted.is_empty();
+                lanes.finish(&job, Ok(()));
+                still_full
+            });
+            if status.is_none() {
+                lanes.lanes.remove(&0);
+            }
+            scheduler.finished.notify_all();
+            drop(lanes);
+            let finished = receive.recv_timeout(Duration::from_secs(2));
+            if finished.is_err() {
+                scheduler.lock().lanes.remove(&0);
+                scheduler.finished.notify_all();
+            }
+            (status, finished)
+        });
+        assert_eq!(status, Some(true), "the next read must wait while the full queue's read is outstanding");
+        finished.expect("finishing the read frees a slot");
+        assert_eq!(scheduler.lock().lanes[&0].unsubmitted.len(), 1);
     }
 
     #[test]
