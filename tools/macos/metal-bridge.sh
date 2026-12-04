@@ -746,6 +746,7 @@ static void mfx_fg_init(void);
 static int present_probe_mode;
 enum { PRODUCER_OFF, PRODUCER_PIXELS, PRODUCER_METADATA };
 static int upscale_producer_mode;
+static int producer_probe_indirect;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -783,6 +784,9 @@ static NTSTATUS init(void *p)
             const char *trace = getenv("MACBOX_METAL_UPSCALE_PRODUCERS");
             if (trace && (!strcmp(trace, "1") || !strcmp(trace, "2")))
                 upscale_producer_mode = trace[0] - '0';
+            const char *indirect_probe = getenv("MACBOX_METAL_PRODUCER_INDIRECT");
+            producer_probe_indirect = upscale_producer_mode == PRODUCER_PIXELS
+                && indirect_probe && !strcmp(indirect_probe, "1");
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1703,10 +1707,18 @@ static u64 producer_next_ns, producer_next_window, producer_next_event;
 
 struct producer_draw_counts { u64 direct, mesh, indirect; };
 
+enum { PRODUCER_INDIRECT_JOBS = 32, PRODUCER_INDIRECT_RECORDS_PER_JOB = 4 };
+struct producer_indirect_job {
+    NSUInteger offset;
+    unsigned records, kind;
+};
+
 struct producer_pass {
     u64 window, event, serial, word;
     struct producer_draw_counts initial_draws;
     u64 indirect_by_kind[6];
+    unsigned indirect_jobs;
+    struct producer_indirect_job jobs[PRODUCER_INDIRECT_JOBS];
     unsigned slot;
     MTLLoadAction load;
     MTLStoreAction store;
@@ -1825,8 +1837,51 @@ static void producer_report_pipelines(struct producer_pass pass)
                 (unsigned long long)pass.event, pass.slot, (unsigned long long)counts->omitted_draws);
 }
 
+static int producer_sample_indirect(id<MTLCommandBuffer> commands, const struct producer_pass *pass, id<MTLBuffer> scratch)
+{
+    if (!pass->indirect_jobs || !scratch) return 0;
+    // Use private readback storage. The clamp scratch can be reused as soon
+    // as the GPU signals completion, before the CPU completion handler runs.
+    const NSUInteger job_bytes = 32 * PRODUCER_INDIRECT_RECORDS_PER_JOB;
+    id<MTLBuffer> readback = [device newBufferWithLength:pass->indirect_jobs * job_bytes options:MTLResourceStorageModeShared];
+    if (!readback) return 0;
+    id<MTLBlitCommandEncoder> copy = [commands blitCommandEncoder];
+    if (!copy) return 0;
+    [copy waitForFence:fence];
+    [copy waitForFence:rfence];
+    for (unsigned i = 0; i < pass->indirect_jobs; ++i) {
+        struct producer_indirect_job job = pass->jobs[i];
+        NSUInteger bytes = job.records * (job.kind >= 4 ? 32 : 20);
+        [copy copyFromBuffer:scratch sourceOffset:job.offset toBuffer:readback destinationOffset:i * job_bytes size:bytes];
+    }
+    [copy updateFence:fence];
+    [copy endEncoding];
+    struct producer_pass sampled = *pass;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted) return;
+        const uint8_t *bytes = readback.contents;
+        unsigned examined[6] = {0}, runnable[6] = {0};
+        for (unsigned i = 0; i < sampled.indirect_jobs; ++i) {
+            struct producer_indirect_job job = sampled.jobs[i];
+            unsigned geometry = job.kind >= 4;
+            const uint32_t *row = (const uint32_t *)(bytes + i * job_bytes);
+            for (unsigned record = 0; record < job.records; record++, row += geometry ? 8 : 5) {
+                ++examined[job.kind];
+                if (geometry ? (row[5] && row[6] && row[7]) : (row[0] && row[1] && (job.kind != 3 || row[2])))
+                    ++runnable[job.kind];
+            }
+        }
+        for (unsigned kind = 0; kind < 6; ++kind) {
+            if (examined[kind]) fprintf(stderr,
+                "macbox_metal: upscale producer indirect event=%llu kind=%u sampled_records=%u runnable_records=%u\n",
+                (unsigned long long)sampled.event, kind, examined[kind], runnable[kind]);
+        }
+    }];
+    return 1;
+}
+
 static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass pass, struct producer_draw_counts draws,
-                             id<MTLBuffer> visibility)
+                             id<MTLBuffer> visibility, id<MTLBuffer> scratch)
 {
     const char *load = pass.load == MTLLoadActionClear ? "clear" : pass.load == MTLLoadActionLoad ? "load" : "dontcare";
     const char *store = pass.store == MTLStoreActionStore ? "store" : "dontcare";
@@ -1855,7 +1910,9 @@ static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass
                     (unsigned long long)pass.event, result != 0);
         }];
     }
-    return pass.sample && producer_sample(commands, pass.event, "post_render", rfence);
+    int sampled = producer_sample_indirect(commands, &pass, scratch);
+    if (pass.sample) sampled |= producer_sample(commands, pass.event, "post_render", rfence);
+    return sampled;
 }
 
 static int producer_close(id<MTLCommandBuffer> commands, u64 serial, u64 word)
@@ -3966,7 +4023,7 @@ static NTSTATUS submit(void *p)
 #define END_PRODUCER_PASS(pipeline) if (traced_pass.event) { \
             u64 draws = st_draw + st_mesh + st_irc; \
             if (upscale_producer_mode == PRODUCER_METADATA) producer_count_pipeline_span(traced_pass.slot, pipeline, draws); \
-            if (producer_end_pass(commands, traced_pass, (struct producer_draw_counts){st_draw, st_mesh, st_irc}, traced_visibility)) { \
+            if (producer_end_pass(commands, traced_pass, (struct producer_draw_counts){st_draw, st_mesh, st_irc}, traced_visibility, scratch)) { \
                 rfence_armed = 0; render_barrier_pending = 0; \
             } \
             traced_pass = (struct producer_pass){0}; \
@@ -4344,6 +4401,15 @@ static NTSTATUS submit(void *p)
                 // clamp rules can leave some records empty at execution time.
                 if (__builtin_expect(traced_pass.event != 0, 0) && o[0] < 6)
                     traced_pass.indirect_by_kind[o[0]] += records;
+                if (__builtin_expect(producer_probe_indirect, 0) && traced_pass.sample
+                    && traced_pass.indirect_jobs < PRODUCER_INDIRECT_JOBS && o[0] < 6) {
+                    unsigned sampled = (unsigned)MIN(records, PRODUCER_INDIRECT_RECORDS_PER_JOB);
+                    NSUInteger bytes = sampled * (o[0] >= 4 ? 32 : 20);
+                    if (off <= scratch.length && bytes <= scratch.length - off) {
+                        traced_pass.jobs[traced_pass.indirect_jobs++] =
+                            (struct producer_indirect_job){off, sampled, (unsigned)o[0]};
+                    }
+                }
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
