@@ -52,6 +52,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <errno.h>
 #include <math.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -743,7 +744,8 @@ static void make_resident(id<MTLAllocation> allocation)
 
 static void mfx_fg_init(void);
 static int present_probe_mode;
-static int upscale_producer_trace_enabled;
+enum { PRODUCER_OFF, PRODUCER_PIXELS, PRODUCER_METADATA };
+static int upscale_producer_mode;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -779,7 +781,8 @@ static NTSTATUS init(void *p)
             if (probe && (!strcmp(probe, "1") || !strcmp(probe, "2")))
                 present_probe_mode = probe[0] - '0';
             const char *trace = getenv("MACBOX_METAL_UPSCALE_PRODUCERS");
-            upscale_producer_trace_enabled = trace && strcmp(trace, "1") == 0;
+            if (trace && (!strcmp(trace, "1") || !strcmp(trace, "2")))
+                upscale_producer_mode = trace[0] - '0';
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -1640,6 +1643,45 @@ static void upscale_probe(id<MTLCommandBuffer> commands, const char *stage, u64 
     probe_textures(commands, stage, "serial", serial, inputs, 2, nil);
 }
 
+// Classify actual render pipeline spans only while a producer pass is armed.
+// The associated words live with the pipeline, independent of archive hits.
+#define PRODUCER_PSO_FRAGMENT (1ull << 31)
+#define PRODUCER_PSO_TARGET (1ull << 32)
+#define PRODUCER_PSO_KNOWN (1ull << 33)
+#define PRODUCER_PSO_BLEND_MASK (PRODUCER_PSO_FRAGMENT - 1)
+enum { PRODUCER_PSO_GROUPS = 8 };
+struct producer_pso_group { u64 state, draws; };
+struct producer_pso_counts {
+    u64 previous_draws, omitted_draws;
+    unsigned used;
+    struct producer_pso_group groups[PRODUCER_PSO_GROUPS];
+};
+
+static u64 producer_pso_state(u64 blend, int target, int fragment)
+{
+    return PRODUCER_PSO_KNOWN | (fragment ? PRODUCER_PSO_FRAGMENT : 0)
+        | (target ? PRODUCER_PSO_TARGET | (blend & PRODUCER_PSO_BLEND_MASK) : 0);
+}
+
+static void producer_count_pso(struct producer_pso_counts *counts, u64 state, u64 draws)
+{
+    for (unsigned i = 0; i < counts->used; ++i) {
+        if (counts->groups[i].state == state) {
+            counts->groups[i].draws += draws;
+            return;
+        }
+    }
+    if (counts->used < PRODUCER_PSO_GROUPS) {
+        counts->groups[counts->used++] = (struct producer_pso_group){state, draws};
+    } else {
+        counts->omitted_draws += draws;
+    }
+}
+
+// Only accessed while submit_lock is held and a matching pass is open.
+static struct producer_pso_counts producer_pso_counts;
+static char producer_pso_key;
+
 // Producer traces cover at most two seconds between upscales, once every five
 // seconds, with bounded metadata and sampling. submit_lock protects this state.
 enum { PRODUCER_MAX_EVENTS = 16, PRODUCER_MAX_SAMPLES = 6 };
@@ -1712,12 +1754,15 @@ static struct producer_pass producer_prepare_pass(MTLRenderPassColorAttachmentDe
     u64 event = producer_event();
     if (!event) return (struct producer_pass){0};
     MTLClearColor clear = attachment.clearColor;
+    if (upscale_producer_mode == PRODUCER_METADATA)
+        producer_pso_counts = (struct producer_pso_counts){ .previous_draws = draws };
     return (struct producer_pass){
         .window = producer_trace.window, .event = event, .serial = serial, .word = word, .initial_draws = draws,
         .slot = slot, .load = attachment.loadAction, .store = attachment.storeAction,
         .clear_rgb_zero = clear.red == 0.0 && clear.green == 0.0 && clear.blue == 0.0,
         .clear_alpha_zero = clear.alpha == 0.0,
-        .sample = attachment.storeAction == MTLStoreActionStore && producer_take_budget(&producer_trace.samples, PRODUCER_MAX_SAMPLES),
+        .sample = upscale_producer_mode == PRODUCER_PIXELS && attachment.storeAction == MTLStoreActionStore
+            && producer_take_budget(&producer_trace.samples, PRODUCER_MAX_SAMPLES),
     };
 }
 
@@ -1729,6 +1774,38 @@ static int producer_sample(id<MTLCommandBuffer> commands, u64 event, const char 
     return probe_textures(commands, "upscale producer", "event", event, &input, 1, render_fence);
 }
 
+static void producer_count_pipeline_span(unsigned slot, u64 pipeline, u64 draws)
+{
+    struct producer_pso_counts *counts = &producer_pso_counts;
+    u64 span = draws - counts->previous_draws;
+    counts->previous_draws = draws;
+    if (!span) return;
+    NSData *metadata = pipeline ? objc_getAssociatedObject(OBJ(pipeline), &producer_pso_key) : nil;
+    u64 state = 0;
+    if (metadata.length == 8 * sizeof(state))
+        memcpy(&state, (const uint8_t *)metadata.bytes + slot * sizeof(state), sizeof(state));
+    producer_count_pso(counts, state, span);
+}
+
+static void producer_report_pipelines(struct producer_pass pass)
+{
+    const struct producer_pso_counts *counts = &producer_pso_counts;
+    for (unsigned i = 0; i < counts->used; ++i) {
+        struct producer_pso_group group = counts->groups[i];
+        uint32_t blend = (uint32_t)(group.state & PRODUCER_PSO_BLEND_MASK);
+        fprintf(stderr, "macbox_metal: upscale producer pipeline event=%llu slot=%u draws=%llu known=%d "
+                        "fragment=%d target=%d write_mask=0x%x blend=%u rgb=%u,%u,%u alpha=%u,%u,%u\n",
+                (unsigned long long)pass.event, pass.slot, (unsigned long long)group.draws,
+                (group.state & PRODUCER_PSO_KNOWN) != 0, (group.state & PRODUCER_PSO_FRAGMENT) != 0,
+                (group.state & PRODUCER_PSO_TARGET) != 0, blend >> 27 & 15, blend & 1,
+                blend >> 1 & 31, blend >> 6 & 31, blend >> 11 & 7,
+                blend >> 14 & 31, blend >> 19 & 31, blend >> 24 & 7);
+    }
+    if (counts->omitted_draws)
+        fprintf(stderr, "macbox_metal: upscale producer pipeline event=%llu slot=%u omitted_draws=%llu\n",
+                (unsigned long long)pass.event, pass.slot, (unsigned long long)counts->omitted_draws);
+}
+
 static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass pass, u64 draws, id<MTLBuffer> visibility)
 {
     const char *load = pass.load == MTLLoadActionClear ? "clear" : pass.load == MTLLoadActionLoad ? "load" : "dontcare";
@@ -1738,6 +1815,7 @@ static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass
             (unsigned long long)pass.window, (unsigned long long)pass.event, (unsigned long long)pass.serial,
             (unsigned long long)pass.word, pass.slot, load, store, pass.load == MTLLoadActionClear && pass.clear_rgb_zero,
             pass.load == MTLLoadActionClear && pass.clear_alpha_zero, (unsigned long long)(draws - pass.initial_draws), pass.sample);
+    if (upscale_producer_mode == PRODUCER_METADATA) producer_report_pipelines(pass);
     if (visibility) {
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status != MTLCommandBufferStatusCompleted) return;
@@ -1757,7 +1835,8 @@ static int producer_close(id<MTLCommandBuffer> commands, u64 serial, u64 word)
                     "events=%u samples=%u omitted=%u\n",
             (unsigned long long)producer_trace.window, (unsigned long long)event, (unsigned long long)serial,
             (unsigned long long)word, producer_trace.events, producer_trace.samples, producer_trace.omitted);
-    int encoded = producer_sample(commands, event, "pre_upscale", rfence_armed ? rfence : nil);
+    int encoded = upscale_producer_mode == PRODUCER_PIXELS
+        && producer_sample(commands, event, "pre_upscale", rfence_armed ? rfence : nil);
     producer_trace.window = 0;
     producer_trace_target = nil;
     return encoded;
@@ -3042,6 +3121,13 @@ static NTSTATUS make_graphics(void *p)
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
                 return 0;
             }
+            if (upscale_producer_mode == PRODUCER_METADATA) {
+                u64 states[8];
+                for (unsigned i = 0; i < 8; ++i)
+                    states[i] = producer_pso_state(a->blend[i], a->colors[i] != 0, fragment != nil);
+                objc_setAssociatedObject(pipeline, &producer_pso_key,
+                    [NSData dataWithBytes:states length:sizeof(states)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             a->handle = hand_out(pipeline);
             a->ok = 1;
         }
@@ -3839,21 +3925,26 @@ static NTSTATUS submit(void *p)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
+#define END_PRODUCER_PASS(pipeline) if (traced_pass.event) { \
+            u64 draws = st_draw + st_mesh + st_irc; \
+            if (upscale_producer_mode == PRODUCER_METADATA) producer_count_pipeline_span(traced_pass.slot, pipeline, draws); \
+            if (producer_end_pass(commands, traced_pass, draws, traced_visibility)) { \
+                rfence_armed = 0; render_barrier_pending = 0; \
+            } \
+            traced_pass = (struct producer_pass){0}; \
+            traced_visibility = nil; \
+        }
 #define END_RENDER if (render) { \
             [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; \
-            render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); \
-            if (traced_pass.event) { \
-                if (producer_end_pass(commands, traced_pass, st_draw + st_mesh + st_irc, traced_visibility)) { \
-                    rfence_armed = 0; render_barrier_pending = 0; \
-                } \
-                traced_pass = (struct producer_pass){0}; \
-                traced_visibility = nil; \
-            } \
+            render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; rfence_armed = 1; gprof_cur = -1; \
+            END_PRODUCER_PASS(cur_rpipe) \
+            RESET_RENDER_CACHE(); \
         }
 #define TRACE_UPSCALE_SOURCE(texture, width, height) do { \
-            if (__builtin_expect(upscale_producer_trace_enabled, 0)) { \
+            if (__builtin_expect(upscale_producer_mode, 0)) { \
                 if (producer_matches(texture, 0, 0)) { \
-                    END_COMPUTE END_BLIT END_RENDER \
+                    if (upscale_producer_mode == PRODUCER_PIXELS) { END_COMPUTE END_BLIT END_RENDER } \
+                    else { END_PRODUCER_PASS(cur_rpipe) } \
                     if (producer_close(commands, last_serial + 1, at)) { \
                         cb_encoded = 1; rfence_armed = 0; render_barrier_pending = 0; \
                     } \
@@ -4496,7 +4587,7 @@ static NTSTATUS submit(void *p)
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
-                    if (__builtin_expect(upscale_producer_trace_enabled, 0) && !traced_pass.event
+                    if (__builtin_expect(upscale_producer_mode, 0) && !traced_pass.event
                         && producer_matches(ct, d.level, d.slice)) {
                         traced_pass = producer_prepare_pass(d, (unsigned)i, last_serial + 1, at, st_draw + st_mesh + st_irc);
                         if (traced_pass.sample) {
@@ -4579,7 +4670,12 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !render) { ok = 0; break; }
-                if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
+                if (cur_rpipe != o[0]) {
+                    if (traced_pass.event && upscale_producer_mode == PRODUCER_METADATA)
+                        producer_count_pipeline_span(traced_pass.slot, cur_rpipe, st_draw + st_mesh + st_irc);
+                    [render setRenderPipelineState:OBJ(o[0])];
+                    cur_rpipe = o[0];
+                }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
                 break;
             case K_RASTER:
@@ -4713,7 +4809,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
-                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                if (__builtin_expect(upscale_producer_mode, 0))
                     producer_note("upload", OBJ(o[4]), o[5], o[6], last_serial + 1, at);
                 break;
             case K_COPY_TEXTURE:
@@ -4723,7 +4819,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
-                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                if (__builtin_expect(upscale_producer_mode, 0))
                     producer_note("copy", OBJ(o[9]), o[11], o[10], last_serial + 1, at);
                 break;
             case K_DOWNLOAD:
@@ -5531,7 +5627,7 @@ static NTSTATUS submit(void *p)
                     GPROF_TAG(4);
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     compute_dirty = 0;
-                    if (__builtin_expect(upscale_producer_trace_enabled, 0) && mode <= 3)
+                    if (__builtin_expect(upscale_producer_mode, 0) && mode <= 3)
                         producer_note("clear_uav", OBJ(o[1]), 0, 0, last_serial + 1, at);
                 }
                 break;
@@ -5585,7 +5681,7 @@ static NTSTATUS submit(void *p)
                                 toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
                         destinationOrigin:MTLOriginMake(0, 0, 0)];
                     GPROF_TAG(2);
-                    if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                    if (__builtin_expect(upscale_producer_mode, 0))
                         producer_note("resolve_copy", dst_t, dlvl, dslc, last_serial + 1, at);
                     break;
                 }
@@ -5699,7 +5795,7 @@ static NTSTATUS submit(void *p)
                         destinationOrigin:MTLOriginMake(0, 0, 0)];
                     GPROF_TAG(2);
                 }
-                if (__builtin_expect(upscale_producer_trace_enabled, 0))
+                if (__builtin_expect(upscale_producer_mode, 0))
                     producer_note("resolve", dst_t, dlvl, dslc, last_serial + 1, at);
                 break;
             }
@@ -5721,6 +5817,7 @@ static NTSTATUS submit(void *p)
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
+#undef END_PRODUCER_PASS
 #undef TRACE_UPSCALE_SOURCE
 #undef FLUSH_PRE_MFX
 #undef FLUSH_RESIDENCY
