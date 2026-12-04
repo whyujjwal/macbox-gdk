@@ -25,6 +25,8 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+#[path = "gameinput_mouse.rs"]
+mod mouse;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -130,6 +132,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// Host input, or a fake in tests.
 trait Source: Send {
+    #[cfg(windows)]
+    fn start_polling(&mut self) {}
+    fn mouse(&mut self) -> Option<mouse::Sample> {
+        None
+    }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -389,6 +396,7 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    mouse: mouse::Pad,
 }
 
 pub struct Hub {
@@ -434,6 +442,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                mouse: mouse::Pad::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -453,6 +462,8 @@ impl Hub {
         hub.state().mac = mac::Mac::from_env();
         hub.poll();
         std::thread::spawn(move || {
+            #[cfg(windows)]
+            lock(&hub.source).start_polling();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -467,18 +478,18 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            (pads, source.keys(), scripted, source.mouse())
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+            .poll(&self.devices, self.one_pad, pads, keys, &scripted, mouse);
         self.deliver(events);
     }
 
@@ -525,8 +536,10 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: &[KeyState],
+        mouse: Option<mouse::Sample>,
     ) -> Vec<Event> {
         let now = now();
+        self.mouse.poll(mouse, now);
         let mut events = std::mem::take(&mut self.pending);
         // A wireless receiver answers for a switched-off pad with an all-zero
         // report; ignore a slot until its current connection reports input.
@@ -561,14 +574,7 @@ impl State {
             }
             base
         });
-        let fallback = self.mac.latch(FALLBACK, fallback, now);
-        self.update(
-            devices,
-            FALLBACK,
-            fallback.map(Value::Pad),
-            now,
-            &mut events,
-        );
+        self.update_fallback(devices, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -598,12 +604,24 @@ impl State {
         };
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = scripted;
-        let pad = self
-            .mac
-            .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
-        self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
+        self.update_fallback(devices, Some(mac::one_pad(base, &pads)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    fn update_fallback(
+        &mut self,
+        devices: &[Device; DEVICES],
+        fallback: Option<PadState>,
+        now: u64,
+        events: &mut Vec<Event>,
+    ) {
+        let pad = self.mac.latch(FALLBACK, fallback, now);
+        if pad.is_none() {
+            self.mouse.reset();
+        }
+        let pad = pad.map(|pad| Value::Pad(self.mouse.apply(pad, now)));
+        self.update(devices, FALLBACK, pad, now, events);
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -766,6 +784,9 @@ extern "system" fn current_reading(
         && let Some(index) = handed
     {
         state.mac.handed(index, now());
+        if index == FALLBACK {
+            state.mouse.handed();
+        }
     }
     hr
 }
@@ -1317,6 +1338,7 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        mouse: Option<super::mouse::RawMouse>,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1331,6 +1353,14 @@ mod host {
     }
 
     impl Source for Host {
+        fn start_polling(&mut self) {
+            self.mouse = super::mouse::RawMouse::start();
+        }
+
+        fn mouse(&mut self) -> Option<super::mouse::Sample> {
+            self.mouse.as_mut()?.poll(focused())
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // macOS port: `MACBOX_HOST_PADS=0` leaves every XInput slot empty, so
             // only the keyboard's stand-in pad exists (bench runs: a controller
@@ -1496,6 +1526,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
+        mouse: Option<mouse::Sample>,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1510,6 +1541,9 @@ mod tests {
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
+        }
+        fn mouse(&mut self) -> Option<mouse::Sample> {
+            self.0.lock().unwrap().mouse
         }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
@@ -1633,6 +1667,58 @@ mod tests {
 
     fn release(reading: *const Reading) {
         slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+    }
+
+    #[test]
+    fn mouse_motion_reaches_the_title_with_held_keyboard_and_mouse_buttons() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            host.lock().unwrap().keys = vec![key(b'W')];
+            host.lock().unwrap().mouse = Some(mouse::Sample {
+                motion: [6, -12],
+                left_button: true,
+                right_button: true,
+            });
+            hub.poll();
+            host.lock().unwrap().mouse = Some(mouse::Sample {
+                left_button: true,
+                ..Default::default()
+            });
+            hub.poll();
+
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let seen = pad(r);
+            assert_eq!((seen.left_y, seen.right_x, seen.right_y), (1.0, 0.25, 0.5));
+            assert_eq!((seen.left_trigger, seen.right_trigger), (1.0, 1.0));
+            release(r);
+
+            hub.poll();
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let seen = pad(r);
+            assert_eq!((seen.right_x, seen.right_y), (0.0, 0.0));
+            assert_eq!((seen.left_trigger, seen.right_trigger), (0.0, 1.0));
+            release(r);
+        }
+    }
+
+    #[test]
+    fn losing_focus_discards_unread_mouse_motion() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(mouse::Sample {
+            motion: [12, 24],
+            left_button: true,
+            ..Default::default()
+        });
+        hub.poll();
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        host.lock().unwrap().mouse = Some(mouse::Sample::default());
+        hub.poll();
+
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let seen = pad(r);
+        assert_eq!((seen.right_x, seen.right_y, seen.right_trigger), (0.0, 0.0, 0.0));
+        release(r);
     }
 
     #[test]

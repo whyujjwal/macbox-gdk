@@ -79,6 +79,17 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
+### Keyboard and mouse
+
+With the game window focused, WASD drives the left stick, IJKL drives the
+right stick, and the arrow keys drive the directional pad. Enter is A,
+Backspace is B, Escape is Menu, and Z and C are the triggers.
+
+Set `MACBOX_MOUSE_PAD=1` to map mouse movement to the right stick and the
+primary and secondary mouse buttons to the right and left triggers. Use
+`MACBOX_HOST_PADS=0` to keep this virtual controller active when a physical
+controller is connected. The title applies its usual controller sensitivity.
+
 ## Running Tests Under Wine
 
 ```bash
