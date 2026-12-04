@@ -636,7 +636,7 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     let wrapped = m.wrap(memory.at, memory.len).expect("wrap the indices");
     let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for indexed in [false, true] {
+    for (indirect, indexed) in [(false, false), (false, true), (true, false), (true, true)] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -649,11 +649,15 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         s.scissors(&[[0, 0, 64, 64]]);
         s.args(stream::RenderStage::Object, (0, 0), &[]);
         s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-        if indexed {
-            let at = stream::GeometryIndices { wide: false, address: wrapped.gpu };
-            s.draw_geometry(pipeline.threads, Some(at), 24, 1, 0, 0, 0);
+        let indices = indexed.then_some(stream::GeometryIndices { wide: false, address: wrapped.gpu });
+        let instances = if indexed { 1 } else { 2 };
+        if indirect {
+            let offset = 0x100;
+            memory.words()[offset / 4..offset / 4 + 5].copy_from_slice(&[24, instances, 0, 0, 0]);
+            let what = stream::Indirect::Geometry { sizes: pipeline.threads, indices };
+            s.indirect(what, (wrapped.handle, offset as u64), 20, 1, None, 1 << 20);
         } else {
-            s.draw_geometry(pipeline.threads, None, 24, 2, 0, 0, 0);
+            s.draw_geometry(pipeline.threads, indices, 24, instances, 0, 0, 0);
         }
         s.end_pass();
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
@@ -674,7 +678,12 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
                 wrong.push((x, y));
             }
         }
-        assert!(wrong.is_empty(), "indexed {indexed}: {} pixels wrong, the first at {:?}", wrong.len(), wrong.first());
+        assert!(
+            wrong.is_empty(),
+            "indirect {indirect} indexed {indexed}: {} pixels wrong, the first at {:?}",
+            wrong.len(),
+            wrong.first()
+        );
         m.release(target.handle);
     }
     for h in [wrapped.handle, pipeline.handle] {

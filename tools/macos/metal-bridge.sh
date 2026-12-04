@@ -1706,6 +1706,7 @@ struct producer_draw_counts { u64 direct, mesh, indirect; };
 struct producer_pass {
     u64 window, event, serial, word;
     struct producer_draw_counts initial_draws;
+    u64 indirect_by_kind[6];
     unsigned slot;
     MTLLoadAction load;
     MTLStoreAction store;
@@ -1834,11 +1835,16 @@ static int producer_end_pass(id<MTLCommandBuffer> commands, struct producer_pass
     u64 indirect = draws.indirect - pass.initial_draws.indirect;
     fprintf(stderr, "macbox_metal: upscale producer window=%llu event=%llu serial=%llu word=%llu op=render slot=%u "
                     "load=%s store=%s clear_rgb_zero=%d clear_alpha_zero=%d draws=%llu sampled=%d "
-                    "direct_draws=%llu mesh_draws=%llu indirect_records=%llu\n",
+                    "direct_draws=%llu mesh_draws=%llu indirect_records=%llu "
+                    "indirect_vertex=%llu indirect_indexed=%llu indirect_mesh=%llu "
+                    "indirect_geometry=%llu indirect_geometry_indexed=%llu\n",
             (unsigned long long)pass.window, (unsigned long long)pass.event, (unsigned long long)pass.serial,
             (unsigned long long)pass.word, pass.slot, load, store, pass.load == MTLLoadActionClear && pass.clear_rgb_zero,
             pass.load == MTLLoadActionClear && pass.clear_alpha_zero, (unsigned long long)(direct + mesh + indirect), pass.sample,
-            (unsigned long long)direct, (unsigned long long)mesh, (unsigned long long)indirect);
+            (unsigned long long)direct, (unsigned long long)mesh, (unsigned long long)indirect,
+            (unsigned long long)pass.indirect_by_kind[0], (unsigned long long)pass.indirect_by_kind[1],
+            (unsigned long long)pass.indirect_by_kind[3], (unsigned long long)pass.indirect_by_kind[4],
+            (unsigned long long)pass.indirect_by_kind[5]);
     if (upscale_producer_mode == PRODUCER_METADATA) producer_report_pipelines(pass);
     if (visibility) {
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -4334,6 +4340,10 @@ static NTSTATUS submit(void *p)
                 if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
                 render_dirty = 1;
                 st_irc += records;
+                // These are the queued record counts. GPU count buffers and
+                // clamp rules can leave some records empty at execution time.
+                if (__builtin_expect(traced_pass.event != 0, 0) && o[0] < 6)
+                    traced_pass.indirect_by_kind[o[0]] += records;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
