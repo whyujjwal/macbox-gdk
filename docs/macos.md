@@ -33,6 +33,12 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
 ```
 
+D3DMetal can serve a title's FidelityFX upscaling calls with AMD's PC
+implementation. Set `MACBOX_GPU=d3d12` and point `MACBOX_FIDELITYFX_DIR` to
+the directory containing `amd_fidelityfx_upscaler_dx12.dll`. The launcher logs
+the selected provider and version when a title creates an upscaler.
+[AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0)
+
 To rebuild the native Metal bridge manually:
 
 ```bash
