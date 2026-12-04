@@ -535,6 +535,8 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    #[cfg(any(feature = "diagnostics", test))]
+    let request = trace_overlapped_read(file, buffer, len, overlapped);
     let writing = gdk_gpu::kernel_will_write(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
@@ -544,17 +546,47 @@ pub extern "system" fn ReadFile(
     // change it (it was 203, a variable not found, from our own setup).
     // SAFETY: a plain query of the thread's last error.
     let error = unsafe { GetLastError() };
+    let pending = done == 0 && error == ERROR_IO_PENDING;
+    #[cfg(any(feature = "diagnostics", test))]
+    if let Some(request) = request {
+        tracing::debug!(
+            target: "gdk_hle::read_file",
+            request, ok = done != 0, pending, last_error = error,
+            "overlapped ReadFile returned"
+        );
+        // SAFETY: restore the thread's last error before further host calls.
+        unsafe { SetLastError(error) };
+    }
     // An overlapped read can still be writing the destination after the
     // call returns, when the blocks are guarded again, and a kernel write
     // into a guarded block under Wine on Rosetta stops the process for
     // good . With tracking on, the read is waited for before the
     // destination is guarded again; the title still sees the pending
     // result, and its event or completion port is signalled as before.
-    if done == 0 && error == ERROR_IO_PENDING && !overlapped.is_null() && gdk_gpu::fault_tracking() {
+    if pending && !overlapped.is_null() && gdk_gpu::fault_tracking() {
         let mut n = 0u32;
-        host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
+        #[cfg(any(feature = "diagnostics", test))]
+        if let Some(request) = request {
+            // SAFETY: the thread's last error may be changed by logging.
+            let before_wait = unsafe { GetLastError() };
+            tracing::debug!(target: "gdk_hle::read_file", request, "overlapped ReadFile wait start");
+            // SAFETY: restore the thread's last error before the host call.
+            unsafe { SetLastError(before_wait) };
+        }
+        let waited = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
             file, overlapped, &mut n, 1,
         );
+        #[cfg(any(feature = "diagnostics", test))]
+        if let Some(request) = request {
+            // SAFETY: a plain query of the thread's last error.
+            let wait_error = unsafe { GetLastError() };
+            tracing::debug!(
+                target: "gdk_hle::read_file",
+                request, ok = waited != 0, bytes = n, last_error = wait_error,
+                "overlapped ReadFile wait returned"
+            );
+        }
+        let _ = waited;
     }
     drop(writing);
     if done == 0 && error != ERROR_IO_PENDING {
@@ -566,6 +598,49 @@ pub extern "system" fn ReadFile(
     // SAFETY: sets the thread's last error.
     unsafe { SetLastError(error) };
     done
+}
+
+/// Logs a request before the destination is opened or the host read starts.
+/// The pointer values let Wine file traces be matched without reading title
+/// memory or looking up a path while the title is issuing I/O.
+#[cfg(any(feature = "diagnostics", test))]
+fn trace_overlapped_read(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    overlapped: *mut c_void,
+) -> Option<u64> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    static ON: OnceLock<bool> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if overlapped.is_null()
+        || !*ON.get_or_init(|| {
+            // SAFETY: preserve the thread's last error across the environment lookup.
+            let error = unsafe { GetLastError() };
+            let enabled = std::env::var_os("MACBOX_TRACE_READFILE").is_some_and(|flag| flag == "1");
+            // SAFETY: restore the saved thread-local error.
+            unsafe { SetLastError(error) };
+            enabled
+        })
+    {
+        return None;
+    }
+
+    // SAFETY: both queries have no arguments.
+    let (error, thread) = unsafe { (GetLastError(), GetCurrentThreadId()) };
+    let request = NEXT.fetch_add(1, Relaxed);
+    tracing::debug!(
+        target: "gdk_hle::read_file",
+        request, thread, ?file, ?overlapped, ?buffer, bytes = len,
+        "overlapped ReadFile start"
+    );
+    // SAFETY: restore the thread's last error before forwarding the read.
+    unsafe { SetLastError(error) };
+    Some(request)
 }
 
 /// A `ReadFile` the host failed (not one still in flight): logged the first
@@ -837,17 +912,80 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         // An OVERLAPPED (32 bytes), zeroed: a read at offset 0, no event.
         let mut ov = [0u64; 4];
-        let ok = ReadFile(handle, out.as_mut_ptr(), out.len() as u32, std::ptr::null_mut(), (&raw mut ov).cast());
-        // SAFETY: a plain query of the thread's last error.
-        let error = unsafe { GetLastError() };
-        assert!(ok != 0 || error == ERROR_IO_PENDING, "ReadFile gave {ok}, last error {error}");
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let (ok, error) = tracing::subscriber::with_default(subscriber, || {
+            let ok = ReadFile(
+                handle,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                std::ptr::null_mut(),
+                (&raw mut ov).cast(),
+            );
+            // SAFETY: a plain query of the thread's last error.
+            (ok, unsafe { GetLastError() })
+        });
+        assert!(
+            ok != 0 || error == ERROR_IO_PENDING,
+            "ReadFile gave {ok}, last error {error}"
+        );
         let mut n = 0;
         let waited = host!("kernel32.dll", "GetOverlappedResult": extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32)(
-            handle, (&raw mut ov).cast(), &mut n, 1,
+            handle,
+            (&raw mut ov).cast(),
+            &mut n,
+            1,
         );
         assert_ne!(waited, 0);
         assert_eq!(n as usize, data.len());
         assert!(out == data);
+
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<_> = logged
+            .lines()
+            .filter(|line| line.contains("overlapped ReadFile"))
+            .collect();
+        if std::env::var_os("MACBOX_TRACE_READFILE").is_some_and(|flag| flag == "1") {
+            let wait = ok == 0 && gdk_gpu::fault_tracking();
+            assert_eq!(lines.len(), if wait { 4 } else { 2 }, "{logged}");
+            assert!(lines[0].contains("overlapped ReadFile start"), "{logged}");
+            assert!(
+                lines[1].contains("overlapped ReadFile returned"),
+                "{logged}"
+            );
+            let request = lines[0]
+                .split_whitespace()
+                .find(|field| field.starts_with("request="))
+                .unwrap();
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.split_whitespace().any(|field| field == request)),
+                "{logged}"
+            );
+            assert!(
+                lines[1].contains(&format!("pending={}", ok == 0)),
+                "{logged}"
+            );
+            if wait {
+                assert!(
+                    lines[2].contains("overlapped ReadFile wait start"),
+                    "{logged}"
+                );
+                assert!(
+                    lines[3].contains("overlapped ReadFile wait returned"),
+                    "{logged}"
+                );
+                assert!(lines[3].contains("ok=true"), "{logged}");
+                assert!(lines[3].contains(&format!("bytes={n}")), "{logged}");
+            }
+        } else {
+            assert!(lines.is_empty(), "{logged}");
+        }
     }
 
     fn text(v: &[u16]) -> String {
