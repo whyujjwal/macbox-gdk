@@ -55,6 +55,11 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
+fn trace_queries() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MACBOX_FIDELITYFX_QUERY_TRACE").as_deref() == Ok("1"))
+}
+
 fn ratio(quality: u32) -> Option<f32> {
     [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
 }
@@ -130,7 +135,12 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     if desc.is_null() { return PARAMETER; }
     // SAFETY: Each descriptor type defines its layout and writable output slots.
     unsafe {
-        match (*desc).kind {
+        let kind = (*desc).kind;
+        let trace = trace_queries();
+        if trace {
+            once!(info, kind = format_args!("{kind:#x}"), "FidelityFX query first called");
+        }
+        match kind {
             GET_VERSIONS => {
                 let q = &mut *desc.cast::<GetVersions>();
                 if q.count.is_null() || q.create_kind != CREATE_UPSCALE { return NO_PROVIDER; }
@@ -151,13 +161,29 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.out.is_null() { return PARAMETER; }
                 *q.out = r;
+                if trace {
+                    once!(info, quality = q.quality, ratio = r, "FidelityFX upscale ratio queried");
+                }
             }
             0x1_0003 => {
                 let q = &*desc.cast::<Resolution>();
                 let Some(r) = ratio(q.quality) else { return PARAMETER };
                 if q.w.is_null() || q.h.is_null() || q.width == 0 || q.height == 0 { return PARAMETER; }
-                *q.w = (q.width as f32 / r).max(1.0) as u32;
-                *q.h = (q.height as f32 / r).max(1.0) as u32;
+                let render = [
+                    (q.width as f32 / r).max(1.0) as u32,
+                    (q.height as f32 / r).max(1.0) as u32,
+                ];
+                *q.w = render[0];
+                *q.h = render[1];
+                if trace {
+                    once!(
+                        info,
+                        quality = q.quality,
+                        display = ?[q.width, q.height],
+                        ?render,
+                        "FidelityFX render resolution queried"
+                    );
+                }
             }
             0x1_0004 => {
                 let q = &*desc.cast::<Phase>();
@@ -229,6 +255,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 pub(super) fn module() -> HleModule {
+    if trace_queries() {
+        once!(info, "FidelityFX quality query tracing active");
+    }
     HleModule {
         name: "fidelityfx",
         dlls: &["amd_fidelityfx_loader_xbox.dll"],
