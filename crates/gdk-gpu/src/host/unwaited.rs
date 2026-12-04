@@ -3557,6 +3557,13 @@ mod tests {
         // Per flight: its copy, its page's bit, its source (the bitmap word
         // with that bit, then the 256 bytes it writes).
         let flights = [(&ca, ba, &sa), (&cb, bb, &sb)];
+        // Fresh trackers see every page as changed. Take the title's bytes
+        // before the first marked write, as a draw refreshes a view before use.
+        for (i, &(copy, ..)) in flights.iter().enumerate() {
+            let pool = pools[i];
+            copy.update(pool, PAGE);
+            assert!(copy.tracker().is_some_and(|t| t.unchanged(pool, pool + PAGE)));
+        }
         crate::host::lander::FORCED.store(4, Relaxed);
         let mut fill = 0u8;
         let mut run = |slots: u64, between: bool| {
@@ -3617,6 +3624,15 @@ mod tests {
             let (s, t) = (before.1, after.1);
             let counts = (t.0 - s.0, t.1 - s.1, t.2 - s.2, t.3 - s.3, t.4 - s.4);
             let plain = title == bytes.map(|b| vec![b; 256]);
+            if !plain {
+                let mismatch = [0, 1].map(|i| {
+                    let offset = title[i].iter().position(|&value| value != bytes[i])?;
+                    let host = flights[i].0.host_bytes(pools[i], pools[i] + 256);
+                    Some((offset, bytes[i], host[offset], title[i][offset]))
+                });
+                eprintln!("marks payload mismatch at {slots} slots, between {between}: \
+                    per flight (offset, expected, GPU copy, title) {mismatch:?}");
+            }
             (looks, plain, after.0 - before.0, counts, after.2 - before.2, a_landed, given)
         };
         let own = |between: bool| {
@@ -3631,6 +3647,7 @@ mod tests {
         assert_eq!(looks, own(false), "off: each look its own page");
         // The plain order's outcome: whether the GPU's bytes went back.
         let plain_off = plain;
+        assert!(plain_off, "off: the GPU payload must land in title memory");
         assert_eq!(waited, 1, "off: B waited for A's look, counted");
         assert_eq!((counts.0, counts.4), (0, 0), "off: no slot taken, no tail");
         assert!(!a_landed, "off: for A's look, not its landing");
