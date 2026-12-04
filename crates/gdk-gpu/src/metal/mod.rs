@@ -437,6 +437,11 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// The previous present, the longest gap between two since the last
+    /// report, and the gaps over twice the last report's frame time.
+    last: Option<Instant>,
+    worst_ns: u64,
+    hitches: u64,
 }
 
 /// How often the frame line is written.
@@ -503,6 +508,14 @@ impl Metal {
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
+        if let Some(last) = p.last.replace(now) {
+            let gap = (now - last).as_nanos() as u64;
+            p.worst_ns = p.worst_ns.max(gap);
+            let typical = FRAME_NS.load(Ordering::Relaxed);
+            if typical > 0 && gap > typical * 2 {
+                p.hitches += 1;
+            }
+        }
         if args.ok != 0 {
             p.size = (args.width, args.height);
         }
@@ -521,6 +534,8 @@ impl Metal {
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
+                worst_ms = format_args!("{:.1}", p.worst_ns as f64 / 1e6),
+                hitches = p.hitches,
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
@@ -552,6 +567,7 @@ impl Metal {
                 );
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            (p.worst_ns, p.hitches) = (0, 0);
         }
     }
 
