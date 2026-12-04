@@ -597,7 +597,8 @@ const DRAW_RECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-re
 /// at each corner in turn, drawn as 2 instances of 8; then 8 of them picked
 /// by 16-bit indices from the second half of a 16-rectangle draw. Every
 /// pixel is checked: the rectangles' in the pixel program's colour, the
-/// rest clear.
+/// rest clear. A compute producer also supplies each of the two indirect
+/// count fields before the render pass in the same submission.
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn rectangle_lists_draw_through_the_geometry_emulation() {
@@ -627,6 +628,14 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     };
     let [vertices, prims, instances] = pipeline.threads;
     assert!(vertices >= 3 && vertices % 3 == 0 && prims > 0 && instances == 1, "sizes {:?}", pipeline.threads);
+    let producer_layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let producer_dxil = include_bytes!(concat!(env!("OUT_DIR"), "/metal-indirect-producer.dxil"));
+    let producer_dxil = with_root_signature(producer_dxil, &producer_layout.serialize()).expect("producer container");
+    let producer = m.compute_pipeline(&producer_dxil).expect("indirect argument producer");
     // The indices: rectangles 8 to 15, as a 16-bit index buffer in title
     // memory (wrapped, as the recorder finds it).
     let memory = Memory::new(64 << 10);
@@ -636,11 +645,41 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
     let wrapped = m.wrap(memory.at, memory.len).expect("wrap the indices");
     let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for (indirect, indexed) in [(false, false), (false, true), (true, false), (true, true)] {
+    const PRODUCER_BASE: usize = 0x1000;
+    // The producer copies its seed at 0x300 to 0x100. Move the start of
+    // the draw record to make that destination the vertex or instance count.
+    for (indirect, indexed, gpu_count) in [
+        (false, false, None),
+        (false, true, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some((0, 24))),
+        (true, false, Some((0, 0))),
+        (true, false, Some((1, 2))),
+    ] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
         let mut s = Stream::default();
+        let instances = if indexed { 1 } else { 2 };
+        let mut record = [24, instances, 0, 0, 0];
+        let (offset, stride) = if let Some((field, value)) = gpu_count {
+            // Start each GPU-authored field in the opposite state: a stale
+            // fetch draws nothing in the positive cases and draws in the negative.
+            if value != 0 {
+                record[field] = 0;
+            }
+            memory.words()[(PRODUCER_BASE + 0x300) / 4] = value;
+            let arguments = (wrapped.gpu + PRODUCER_BASE as u64).to_le_bytes();
+            s.dispatch(producer.handle, producer.threads, (0, 0), &arguments, [1, 1, 1]);
+            // K_PASS must order its clamp behind the preceding compute work.
+            (PRODUCER_BASE + 0x100 - 4 * field, 16)
+        } else {
+            (0x100, 20)
+        };
+        if indirect {
+            memory.words()[offset / 4..offset / 4 + record.len()].copy_from_slice(&record);
+        }
         let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
         s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
         s.render_pipeline(pipeline.handle, 0);
@@ -650,12 +689,9 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         s.args(stream::RenderStage::Object, (0, 0), &[]);
         s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
         let indices = indexed.then_some(stream::GeometryIndices { wide: false, address: wrapped.gpu });
-        let instances = if indexed { 1 } else { 2 };
         if indirect {
-            let offset = 0x100;
-            memory.words()[offset / 4..offset / 4 + 5].copy_from_slice(&[24, instances, 0, 0, 0]);
             let what = stream::Indirect::Geometry { sizes: pipeline.threads, indices };
-            s.indirect(what, (wrapped.handle, offset as u64), 20, 1, None, 1 << 20);
+            s.indirect(what, (wrapped.handle, offset as u64), stride, 1, None, 1 << 20);
         } else {
             s.draw_geometry(pipeline.threads, indices, 24, instances, 0, 0, 0);
         }
@@ -663,16 +699,25 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        if let Some((field, value)) = gpu_count {
+            record[field] = value;
+            assert_eq!(
+                &memory.words()[offset / 4..offset / 4 + record.len()],
+                &record,
+                "GPU-authored field {field}"
+            );
+        }
         let mut pixels = vec![0u8; 64 * 64 * 4];
         m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
         let want = [64u8, 128, 191, 255];
         let first = if indexed { 8 } else { 0 };
+        let draws = gpu_count.is_none_or(|(_, count)| count != 0);
         let mut wrong = Vec::new();
         for (i, p) in pixels.chunks(4).enumerate() {
             // Row 0 is clip space's top (y = 1).
             let (x, y) = (i % 64, 63 - i / 64);
             let r = y / 16 * 4 + x / 16;
-            let inside = (first..16).contains(&r) && (4..12).contains(&(x % 16)) && (4..12).contains(&(y % 16));
+            let inside = draws && (first..16).contains(&r) && (4..12).contains(&(x % 16)) && (4..12).contains(&(y % 16));
             let expected = if inside { want } else { [0; 4] };
             if p.iter().zip(expected).any(|(&a, b)| a.abs_diff(b) > 1) {
                 wrong.push((x, y));
@@ -680,13 +725,13 @@ fn rectangle_lists_draw_through_the_geometry_emulation() {
         }
         assert!(
             wrong.is_empty(),
-            "indirect {indirect} indexed {indexed}: {} pixels wrong, the first at {:?}",
+            "indirect {indirect} indexed {indexed} GPU count {gpu_count:?}: {} pixels wrong, the first at {:?}",
             wrong.len(),
             wrong.first()
         );
         m.release(target.handle);
     }
-    for h in [wrapped.handle, pipeline.handle] {
+    for h in [wrapped.handle, pipeline.handle, producer.handle] {
         m.release(h);
     }
 }
