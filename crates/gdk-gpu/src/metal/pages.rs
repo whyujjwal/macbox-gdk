@@ -213,7 +213,7 @@ static BLOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free 2 MiB bitset of covered 64 KiB pages below `TOP` (`1 << 24` pages),
 /// updated under [`OWNERS`] in `Owners::cover` so `name_holding` skips locking
-/// `OWNERS` for already-covered pages (called on every mirrored buffer view).
+/// `OWNERS` for fallback addresses on already-covered pages.
 const COVERED_WORDS: usize = (1 << 24) / 64;
 static COVERED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
 
@@ -387,11 +387,13 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     if address < 0x10000 || address >= TOP {
         return;
     }
-    if is_page_covered(address) {
-        return;
-    }
+    // A covered first page can be shared by another buffer. Resolve the
+    // exact buffer before using coverage to decide whether to open a window.
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
         name_buffer(start, len);
+        return;
+    }
+    if is_page_covered(address) {
         return;
     }
     let mut o = owners();
@@ -698,6 +700,37 @@ mod tests {
         assert!(!named(0x77_5002_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+    }
+
+    #[test]
+    fn a_covered_first_page_still_names_the_rest_of_a_new_buffer() {
+        const PAGE: u64 = 1 << PAGE_SHIFT;
+        let first = 0x77_6000_0000;
+        let second = first + PAGE / 2;
+        let end_page = first + PAGE;
+        let buffers = [(first, PAGE / 2), (second, PAGE)];
+        for (at, len) in buffers {
+            crate::shadow::register(at as usize, at, len);
+        }
+        let covered = |at| owners().covered_at(at);
+        name_holding(first, 1);
+        let before = (covered(first), covered(end_page));
+        let holding = crate::shadow::buffer_holding(second + 16, 1);
+        name_holding(second + 16, 1);
+        let second_tail = covered(end_page);
+        buffer_released(first, PAGE / 2);
+        let first_released = (covered(first), covered(end_page));
+        buffer_released(second, PAGE);
+        let both_released = (covered(first), covered(end_page));
+        for (at, _) in buffers {
+            crate::shadow::unregister(at as usize, at);
+        }
+
+        assert_eq!(before, (true, false));
+        assert_eq!(holding, Some((second, PAGE)));
+        assert!(second_tail, "the second buffer must name its tail page");
+        assert_eq!(first_released, (true, true), "the second buffer still covers both pages");
+        assert_eq!(both_released, (false, false));
     }
 
     #[test]
