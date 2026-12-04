@@ -742,6 +742,7 @@ static void make_resident(id<MTLAllocation> allocation)
 }
 
 static void mfx_fg_init(void);
+static int present_probe_mode;
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
@@ -773,6 +774,9 @@ static NTSTATUS init(void *p)
             init_cache(a->cache);
             os_health_init();
             mfx_fg_init();
+            const char *probe = getenv("MACBOX_METAL_PRESENT_PROBE");
+            if (probe && (!strcmp(probe, "1") || !strcmp(probe, "2")))
+                present_probe_mode = probe[0] - '0';
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -887,6 +891,8 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // A framebuffer-only drawable cannot be the source of a blit.
+                if (present_probe_mode == 2) layer.framebufferOnly = NO;
             });
             app_nap_suppress(0);
         }
@@ -1441,6 +1447,193 @@ static void present_fit_rect(
     }
 }
 
+// One texel at each point of a 3 x 3 interior grid, in an aligned row.
+enum { PROBE_POINTS = 9, PROBE_STRIDE = 256, PROBE_MAX_PLANES = 3 };
+
+struct probe_input {
+    // The caller holds this through encoding; the command buffer or handler
+    // holds it through execution.
+    __unsafe_unretained id<MTLTexture> texture;
+    const char *kind;
+    MTLScissorRect area;
+    int packed_rgb9e5;
+};
+
+struct probe_plane {
+    const char *kind;
+    NSUInteger width, height;
+    MTLPixelFormat format;
+    int packed_rgb9e5;
+};
+
+static int probe_bgra(MTLPixelFormat format)
+{
+    return format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatBGRA8Unorm_sRGB;
+}
+
+static void probe_pixel(struct probe_plane plane, const uint8_t *pixel, float rgba[4])
+{
+    if (plane.packed_rgb9e5 || plane.format == MTLPixelFormatRGB9E5Float) {
+        uint32_t packed;
+        memcpy(&packed, pixel, sizeof(packed));
+        // Matches the shader's pack_rgb9e5: R in the low bits, exponent biased by 24.
+        float scale = ldexpf(1.0f, (int)(packed >> 27) - 24);
+        for (unsigned c = 0; c < 3; ++c)
+            rgba[c] = (float)((packed >> (9 * c)) & 511u) * scale;
+        rgba[3] = 1.0f;
+    } else if (plane.format == MTLPixelFormatRGBA16Float) {
+        _Float16 half[4];
+        memcpy(half, pixel, sizeof(half));
+        for (unsigned c = 0; c < 4; ++c) rgba[c] = (float)half[c];
+    } else {
+        int bgra = probe_bgra(plane.format);
+        rgba[0] = pixel[bgra ? 2 : 0] / 255.0f;
+        rgba[1] = pixel[1] / 255.0f;
+        rgba[2] = pixel[bgra ? 0 : 2] / 255.0f;
+        rgba[3] = pixel[3] / 255.0f;
+    }
+}
+
+static void probe_report(const char *stage, const char *key, u64 sequence,
+                         struct probe_plane plane, const uint8_t *samples)
+{
+    unsigned low[] = {15, 15, 15}, high[] = {0, 0, 0};
+    unsigned nonzero = 0, non_dark = 0, opaque = 0, invalid = 0;
+    for (unsigned i = 0; i < PROBE_POINTS; ++i) {
+        float rgba[4];
+        probe_pixel(plane, samples + i * PROBE_STRIDE, rgba);
+        int any_nonzero = 0, any_non_dark = 0, bad = !isfinite(rgba[3]);
+        opaque += isfinite(rgba[3]) && rgba[3] >= 240.0f / 255.0f;
+        for (unsigned c = 0; c < 3; ++c) {
+            if (!isfinite(rgba[c])) {
+                bad = 1;
+                rgba[c] = 0.0f;
+            }
+            any_nonzero |= rgba[c] != 0.0f;
+            any_non_dark |= rgba[c] >= 1.0f / 16.0f;
+            unsigned value = (unsigned)fminf(15.0f, fmaxf(0.0f, rgba[c] * 16.0f));
+            if (value < low[c]) low[c] = value;
+            if (value > high[c]) high[c] = value;
+        }
+        nonzero += any_nonzero;
+        non_dark += any_non_dark;
+        invalid += bad;
+    }
+    fprintf(stderr,
+            "macbox_metal: %s probe %s=%llu plane=%s format=%lu size=%lux%lu samples=%u "
+            "rgb_min_4bit=%u,%u,%u rgb_max_4bit=%u,%u,%u nonzero=%u non_dark=%u opaque=%u invalid=%u%s\n",
+            stage, key, (unsigned long long)sequence, plane.kind, (unsigned long)plane.format,
+            (unsigned long)plane.width, (unsigned long)plane.height, PROBE_POINTS,
+            low[0], low[1], low[2], high[0], high[1], high[2], nonzero, non_dark, opaque, invalid,
+            plane.packed_rgb9e5 ? " encoding=rgb9e5" : "");
+}
+
+static int probe_due(u64 *next_ns)
+{
+    u64 now = now_ns();
+    if (now < *next_ns) return 0;
+    *next_ns = now + 5000000000ull;
+    return 1;
+}
+
+// Under submit_lock, after the producer has updated fence. Chain the copy
+// on that fence so a later submission cannot overwrite a sampled texture
+// before the blit completes. The CPU reads only successfully completed work.
+static void probe_textures(id<MTLCommandBuffer> commands, const char *stage, const char *key, u64 sequence,
+                           const struct probe_input *inputs, unsigned count)
+{
+    struct { struct probe_plane planes[PROBE_MAX_PLANES]; } readback = {0};
+    id<MTLBuffer> buffer = nil;
+    id<MTLBlitCommandEncoder> blit = nil;
+    NSMutableArray<id<MTLTexture>> *retained = commands.retainedReferences ? nil : [NSMutableArray new];
+    for (unsigned i = 0; i < count; ++i) {
+        id<MTLTexture> texture = inputs[i].texture;
+        const char *kind = inputs[i].kind;
+        MTLPixelFormat format = texture.pixelFormat;
+        MTLScissorRect area = inputs[i].area;
+        int packed_rgb9e5 = inputs[i].packed_rgb9e5;
+        if (!texture || texture.framebufferOnly || texture.textureType != MTLTextureType2D
+            || texture.sampleCount != 1 || texture.storageMode == MTLStorageModeMemoryless
+            || !area.width || !area.height
+            || !(probe_bgra(format) || format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatRGBA8Unorm_sRGB
+                 || format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRGB9E5Float
+                 || (packed_rgb9e5 && format == MTLPixelFormatR32Uint))) {
+            fprintf(stderr, "macbox_metal: %s probe %s=%llu plane=%s format=%lu size=%lux%lu status=%s\n",
+                    stage, key, (unsigned long long)sequence, kind, (unsigned long)format,
+                    (unsigned long)texture.width, (unsigned long)texture.height, texture ? "unsupported" : "absent");
+            continue;
+        }
+        if (!blit) {
+            buffer = [device newBufferWithLength:count * PROBE_POINTS * PROBE_STRIDE
+                                         options:MTLResourceStorageModeShared];
+            if (buffer) blit = [commands blitCommandEncoder];
+            if (!blit) {
+                fprintf(stderr, "macbox_metal: %s probe %s=%llu status=readback_unavailable\n",
+                        stage, key, (unsigned long long)sequence);
+                return;
+            }
+            [blit waitForFence:fence];
+        }
+        [retained addObject:texture];
+        readback.planes[i] = (struct probe_plane){kind, texture.width, texture.height, format, packed_rgb9e5};
+        for (unsigned point = 0; point < PROBE_POINTS; ++point) {
+            NSUInteger x = area.x + (area.width - 1) * (point % 3 + 1) / 4;
+            NSUInteger y = area.y + (area.height - 1) * (point / 3 + 1) / 4;
+            [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0
+                     sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1)
+                         toBuffer:buffer destinationOffset:(i * PROBE_POINTS + point) * PROBE_STRIDE
+           destinationBytesPerRow:PROBE_STRIDE destinationBytesPerImage:0];
+        }
+    }
+    if (!blit) return;
+    [blit updateFence:fence];
+    [blit endEncoding];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)retained;
+        if (done.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "macbox_metal: %s probe %s=%llu status=command_error\n", stage, key, (unsigned long long)sequence);
+            return;
+        }
+        const uint8_t *bytes = buffer.contents;
+        for (unsigned i = 0; i < count; ++i) {
+            if (readback.planes[i].kind)
+                probe_report(stage, key, sequence, readback.planes[i], bytes + i * PROBE_POINTS * PROBE_STRIDE);
+        }
+    }];
+}
+
+static void present_probe(id<MTLCommandBuffer> commands, u64 frame, id<MTLTexture> source,
+                          id<MTLTexture> overlay, id<MTLTexture> target, MTLScissorRect drawable_area)
+{
+    static u64 next_ns;
+    if (!probe_due(&next_ns)) return;
+    struct probe_input inputs[] = {
+        {source, "source", {0, 0, source.width, source.height}, 0},
+        {overlay, "overlay", {0, 0, overlay.width, overlay.height}, 0},
+        {target, "drawable", drawable_area, 0},
+    };
+    probe_textures(commands, "present", "frame", frame, inputs, present_probe_mode == 2 ? 3 : 2);
+}
+
+enum upscale_probe_stage { PROBE_TEMPORAL, PROBE_SPATIAL, PROBE_BILINEAR, PROBE_UPSCALE_STAGES };
+
+static int upscale_probe_due(enum upscale_probe_stage stage)
+{
+    static u64 next_ns[PROBE_UPSCALE_STAGES];
+    return __builtin_expect(present_probe_mode != 0, 0) && probe_due(&next_ns[stage]);
+}
+
+static void upscale_probe(id<MTLCommandBuffer> commands, const char *stage, u64 serial,
+                          id<MTLTexture> input, NSUInteger in_w, NSUInteger in_h,
+                          id<MTLTexture> output, NSUInteger out_w, NSUInteger out_h, int packed_rgb9e5)
+{
+    struct probe_input inputs[] = {
+        {input, "input", {0, 0, MIN(in_w, input.width), MIN(in_h, input.height)}, 0},
+        {output, "output", {0, 0, MIN(out_w, output.width), MIN(out_h, output.height)}, packed_rgb9e5},
+    };
+    probe_textures(commands, stage, "serial", serial, inputs, 2);
+}
+
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
 // clear to a colour that moves with the frame number when it is 0. The
 // present is committed behind everything submitted before it. `cpu_ns` is
@@ -1778,6 +1971,10 @@ static NTSTATUS present(void *p)
         rfence_armed = 0;
         render_barrier_pending = 0;
         [encoder endEncoding];
+        if (__builtin_expect(present_probe_mode != 0, 0) && encoder) {
+            id<MTLTexture> overlay = a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil;
+            present_probe(commands, a->frame, present_src, overlay, present_probe_mode == 2 ? target : nil, sc);
+        }
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
@@ -4570,6 +4767,11 @@ static NTSTATUS submit(void *p)
                 [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                 GPROF_TAG(4);
                 compute_dirty = 0;
+                if (upscale_probe_due(PROBE_BILINEAR)) {
+                    END_COMPUTE
+                    upscale_probe(commands, "bilinear upscale", last_serial + 1,
+                                  src_view, sizes[0], sizes[1], dst_tex, sizes[2], sizes[3], dst_rgb9e5);
+                }
                 break;
             }
             case K_TEMPORAL_UPSCALE: {
@@ -4754,6 +4956,9 @@ static NTSTATUS submit(void *p)
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            if (upscale_probe_due(PROBE_TEMPORAL))
+                                upscale_probe(mfx_cb, "temporal upscale", last_serial + 1,
+                                              color_view, in_w, in_h, out_tex, out_w, out_h, 0);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -4899,6 +5104,9 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            if (upscale_probe_due(PROBE_SPATIAL))
+                                upscale_probe(mfx_cb, "spatial upscale", last_serial + 1,
+                                              color_view, in_w, in_h, out_tex, out_w, out_h, 0);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -4958,6 +5166,11 @@ static NTSTATUS submit(void *p)
                     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
                     GPROF_TAG(4);
                     compute_dirty = 0;
+                    if (upscale_probe_due(PROBE_BILINEAR)) {
+                        END_COMPUTE
+                        upscale_probe(commands, "bilinear upscale", last_serial + 1,
+                                      color_view, in_w, in_h, dst_tex, out_w, out_h, dst_rgb9e5);
+                    }
                 }
                 break;
             }
