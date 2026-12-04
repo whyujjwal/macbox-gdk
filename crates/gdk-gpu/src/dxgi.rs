@@ -232,8 +232,8 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// a title paces by them.
 extern "system" fn modes(
     _: This,
-    _format: u32,
-    _flags: u32,
+    format: u32,
+    flags: u32,
     count: *mut u32,
     out: *mut Mode,
 ) -> HRESULT {
@@ -241,8 +241,13 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let trace = crate::switch::on("MACBOX_DXGI_MODE_TRACE");
     if out.is_null() {
         *count = 1;
+        if trace {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| tracing::info!(filled = false, format, flags, modes = *count, "DXGI console display modes"));
+        }
         return S_OK;
     }
     if *count < 1 {
@@ -258,6 +263,21 @@ extern "system" fn modes(
         scaling: 0,
         flags: 0,
     };
+    if trace {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                filled = true,
+                format,
+                flags,
+                modes = *count,
+                width = mode.width,
+                height = mode.height,
+                refresh = ?mode.refresh,
+                "DXGI console display modes"
+            );
+        });
+    }
     // SAFETY: checked non-null; room for `count` >= 1 modes.
     unsafe { out.write(mode) };
     S_OK
@@ -281,6 +301,7 @@ mod tests {
     type Get = extern "system" fn(This, *mut This) -> HRESULT;
     type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
     type Describe = extern "system" fn(This, *mut AdapterDescription) -> HRESULT;
+    type DisplayModes = extern "system" fn(This, u32, u32, *mut u32, *mut Mode) -> HRESULT;
 
     /// Minecraft's startup: device → DXGI device (newest first) → adapter →
     /// description, factory, first output.
@@ -321,6 +342,17 @@ mod tests {
         let outputs = slot::<Indexed>(adapter, 0x38);
         assert_eq!(outputs(adapter, 0, &mut output), S_OK);
         assert!(!output.is_null());
+
+        let modes = slot::<DisplayModes>(output, 0xa8);
+        let mut count = 0;
+        assert_eq!(modes(output, 28, 0, &mut count, std::ptr::null_mut()), S_OK);
+        assert_eq!(count, 1);
+        let mut mode = std::mem::MaybeUninit::<Mode>::uninit();
+        assert_eq!(modes(output, 28, 0, &mut count, mode.as_mut_ptr()), S_OK);
+        // SAFETY: a successful fill with one returned mode wrote the record.
+        let mode = unsafe { mode.assume_init() };
+        assert_eq!((count, mode.width, mode.height, mode.refresh), (1, 3840, 2160, [60, 1]));
+
         assert_eq!(outputs(adapter, 1, &mut output), NOT_FOUND);
     }
 
