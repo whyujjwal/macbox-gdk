@@ -4020,12 +4020,13 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MACBOX_METAL_TBDR_PIPELINE");
             tbdr_pipeline = (!v || strcmp(v, "0") != 0);
         }
-        // Direct dispatch for uncounted single-record indirect compute (`o[5] == 0 && records == 1`):
-        // avoids GPU clamp_batch + MTLFence compute encoder splits (`=1` default, `=2` fence split on dirty, `=0` off).
+        // Keep record limits and clamp fences by default. Modes 1 and 2 opt
+        // into direct dispatch for single uncounted compute records. Mode 2
+        // can split the encoder to order preceding writes.
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
             const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && v[0]) ? atoi(v) : 1;
+            direct_ind_c = (v && v[0]) ? atoi(v) : 0;
         }
         int compute_wrote_since_enc = 0;
         int ind_c_saw_barrier = 0;

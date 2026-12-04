@@ -814,14 +814,14 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     for (i, r) in [[3u32, 1, 1], [70000, 70000, 1], [2, 2, 1], [5, 1, 1]].iter().enumerate() {
         words[i * 4..i * 4 + 3].copy_from_slice(r);
     }
-    let run = |count: Option<u32>, widest: u32| -> u32 {
+    let run = |count: Option<u32>, records: u32, widest: u32| -> u32 {
         let words = memory.words();
         words[0x100 / 4] = count.unwrap_or(0);
         words[0x200 / 4] = 0;
         let counter = (w.gpu + 0x200).to_le_bytes();
         let mut s = Stream::default();
         let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter };
-        s.indirect(what, (w.handle, 0), 16, 4, count.map(|_| (w.handle, 0x100)), widest);
+        s.indirect(what, (w.handle, 0), 16, records, count.map(|_| (w.handle, 0x100)), widest);
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
@@ -829,15 +829,18 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     };
     const WIDE: u32 = 1 << 20;
     const NARROW: u32 = 65_535;
-    assert_eq!(run(Some(3), WIDE), 3 + 4, "the first three records, the second run empty");
-    assert_eq!(run(None, WIDE), 3 + 4 + 5, "all four");
-    assert_eq!(run(Some(0), WIDE), 0, "a count of 0 runs none");
+    assert_eq!(run(Some(3), 4, WIDE), 3 + 4, "the first three records, the second run empty");
+    assert_eq!(run(None, 4, WIDE), 3 + 4 + 5, "all four");
+    assert_eq!(run(Some(0), 4, WIDE), 0, "a count of 0 runs none");
 
     memory.words()[0] = NARROW + 1;
-    assert_eq!(run(Some(1), WIDE), NARROW + 1, "wide mode runs every group");
-    assert_eq!(run(Some(1), NARROW), NARROW, "narrow mode clamps the same record");
+    assert_eq!(run(Some(1), 4, WIDE), NARROW + 1, "wide mode runs every group");
+    assert_eq!(run(Some(1), 4, NARROW), NARROW, "narrow mode clamps the same record");
+    if std::env::var_os("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE").is_none() {
+        assert_eq!(run(None, 1, NARROW), NARROW, "the default also clamps one uncounted record");
+    }
     memory.words()[0] = WIDE + 1;
-    assert_eq!(run(Some(1), WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
+    assert_eq!(run(Some(1), 4, WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
     m.release(w.handle);
     m.release(pipeline.handle);
 }
