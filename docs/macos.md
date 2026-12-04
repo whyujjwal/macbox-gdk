@@ -8,7 +8,7 @@ Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 1. Installs required build tools via Homebrew (`rustup`, `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf`).
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
 3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, and skipping the WASAPI CoreAudio event timer for polling streams).
-4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
+4. Extracts the D3DMetal framework, shader converter, and paired Windows and Unix Wine modules from Apple's Game Porting Toolkit `.dmg`.
 5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
 6. Builds `gdk-run.exe`.
 
@@ -16,6 +16,10 @@ To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-time
 with MinGW-w64 installed and a default audio output device available. Set
 `WINE` to test a specific CrossOver executable. Pass `--expect-unpatched` to
 check the original timer counts on an unpatched CrossOver 26.3.0 runtime.
+
+If setup reports incomplete D3DMetal Wine modules, rerun it with the evaluation
+environment in Downloads or set `GPTK_DMG` to its disk image. Setup can use an
+installed shader converter for native Metal while the D3DMetal modules are missing.
 
 ## Running a GDK Executable
 

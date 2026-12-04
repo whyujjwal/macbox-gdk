@@ -75,46 +75,75 @@ else
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
-if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
+# Native Metal only needs the shader converter. D3DMetal also needs the
+# Windows and Unix Wine modules from the same evaluation environment.
+d3dmetal_pair() {
+  local lib="$1" module
+  [[ -s $lib/external/D3DMetal.framework/Versions/A/D3DMetal &&
+     -s $lib/external/libd3dshared.dylib ]] || return 1
+  for module in d3d12 dxgi; do
+    [[ -s $lib/wine/x86_64-windows/$module.dll &&
+       -s $lib/wine/x86_64-unix/$module.so ]] || return 1
+  done
+}
+
+d3dmetal_installed() {
+  local module stock
+  [[ ! -e $WINE_DIR/.macbox-d3dmetal-incomplete ]] && d3dmetal_pair "$WINE_DIR/lib" || return 1
+  # A source Wine build can replace the Windows modules while leaving the
+  # toolkit's Unix modules in place. Compare with our own build if retained.
+  for module in d3d12 dxgi; do
+    stock="$ROOT/target/crossover/build/dlls/$module/x86_64-windows/$module.dll"
+    if [[ -f $stock ]] && cmp -s "$stock" "$WINE_DIR/lib/wine/x86_64-windows/$module.dll"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+if d3dmetal_installed; then
   say "D3DMetal already added"
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
   downloads=("$HOME"/Downloads/Game_Porting_Toolkit*.dmg(Nom))
   dmg="${GPTK_DMG:-${downloads[1]:-}}"
   if [[ -z $dmg || ! -f $dmg ]]; then
-    print
-    print -P "%F{yellow}One manual step is left.%f Apple only gives D3DMetal to people who sign in, so you have to download it yourself:"
-    print "  1. Open https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
-    print "  2. Sign in with any Apple account (a free one works) and download the newest Game Porting Toolkit .dmg"
-    print "  3. Leave it in your Downloads folder and run ./setup.sh again"
-    exit 1
+    converter="${MACBOX_MSC_LIB:-$WINE_DIR/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib}"
+    if [[ -s $converter ]]; then
+      print -P "%F{yellow}D3DMetal's Wine modules are incomplete.%f Continuing with native Metal."
+    else
+      print -P "%F{yellow}The Metal shader converter is missing.%f"
+    fi
+    print "Download the Game Porting Toolkit from https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
+    print "Then run ./setup.sh again with the .dmg in Downloads or set GPTK_DMG to its path."
+    [[ -s $converter ]] || exit 1
+  else
+    say "installing D3DMetal from ${dmg:t}"
+    outer="$(mktemp -d)"; inner="$(mktemp -d)"
+    # Detach both images however this step ends, so a failed run does not
+    # leave the toolkit mounted for the next one.
+    unmount() {
+      hdiutil detach -quiet "$inner" 2> /dev/null || true
+      hdiutil detach -quiet "$outer" 2> /dev/null || true
+      rmdir "$inner" "$outer" 2> /dev/null || true
+    }
+    trap unmount EXIT
+    hdiutil attach -quiet -nobrowse -readonly -mountpoint "$outer" "$dmg" \
+      || die "could not open ${dmg:t}. It may be an incomplete download: delete it, download it again and run ./setup.sh again"
+    eval_dmg=("$outer"/Evaluation*.dmg(N))
+    (( ${#eval_dmg} )) || die "${dmg:t} has no Evaluation .dmg inside. Check that it is Apple's Game Porting Toolkit"
+    hdiutil attach -quiet -nobrowse -readonly -mountpoint "$inner" "$eval_dmg[1]" \
+      || die "could not open ${eval_dmg[1]:t} inside ${dmg:t}"
+    d3dmetal_pair "$inner/redist/lib" \
+      || die "${dmg:t} has an incomplete D3DMetal toolkit payload in redist/lib. Select the Game Porting Toolkit evaluation environment"
+    # A failed copy must be retried even if all expected paths now exist.
+    touch "$WINE_DIR/.macbox-d3dmetal-incomplete"
+    ditto "$inner/redist/lib/" "$WINE_DIR/lib/" && d3dmetal_pair "$WINE_DIR/lib" \
+      || die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
+    rm "$WINE_DIR/.macbox-d3dmetal-incomplete"
+    unmount
+    trap - EXIT
   fi
-  say "adding D3DMetal from ${dmg:t}"
-  outer="$(mktemp -d)"; inner="$(mktemp -d)"
-  # Detach both images however this step ends, so a failed run does not leave
-  # the toolkit mounted for the next one.
-  unmount() {
-    hdiutil detach -quiet "$inner" 2> /dev/null || true
-    hdiutil detach -quiet "$outer" 2> /dev/null || true
-    rmdir "$inner" "$outer" 2> /dev/null || true
-  }
-  trap unmount EXIT
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$outer" "$dmg" \
-    || die "could not open ${dmg:t}. It may be an incomplete download: delete it, download it again and run ./setup.sh again"
-  eval_dmg=("$outer"/Evaluation*.dmg(N))
-  (( ${#eval_dmg} )) || die "${dmg:t} has no Evaluation .dmg inside. Check that it is Apple's Game Porting Toolkit"
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$inner" "$eval_dmg[1]" \
-    || die "could not open ${eval_dmg[1]:t} inside ${dmg:t}"
-  [[ -d $inner/redist/lib/external/D3DMetal.framework ]] \
-    || die "${dmg:t} has no D3DMetal.framework where setup expects it (redist/lib/external). Download the newest Game Porting Toolkit and run ./setup.sh again"
-  # A half-copied framework would make the next run skip this step, so remove
-  # it if the copy fails.
-  ditto "$inner/redist/lib/" "$WINE_DIR/lib/" || {
-    rm -rf "$WINE_DIR/lib/external/D3DMetal.framework"
-    die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
-  }
-  unmount
-  trap - EXIT
 fi
 
 # Wine runs every Windows program as its loader, lib/wine/x86_64-unix/wine,
