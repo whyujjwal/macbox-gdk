@@ -2583,14 +2583,13 @@ static uint64_t ir_compat_flags(void)
     int fast = fast_ir_mode();
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
-    // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
-    // and zeroed deferred lighting/sky HDR outputs.
+    // Apple 10), and D3DMetal's 0x80 and 0x600.
+    // Bit 0x100 rewrites regular 2D reads as array reads. The bridge binds
+    // regular Metal 2D textures, including on Apple 7.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
-    if (family < 1008) flags |= 0x100;
     if (fast >= 1) flags &= ~(uint64_t)(1 | 32);
-    if (fast >= 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast >= 2) flags &= ~(uint64_t)(2 | 16);
     return flags;
 }
 

@@ -30,6 +30,9 @@ void main(uint i : SV_DispatchThreadID)
     float4 c = tex.SampleLevel(heap_sampler, float2(0.5, 0.5), 0) + tex.SampleLevel(immediate, float2(0.25, 0.25), 0);
     uint v = asuint(c.x) + page_table.Load(i * 4) + root_cb.v + root_srv.Load(0) + view_addresses.Load(0) + ud[1].w;
     out_buf.Store(i * 4, v);
+    uint x = i & 3;
+    uint y = (x + 1 + 2 * ((i >> 2) & 1)) & 3;
+    out_buf.Store((64 + i) * 4, asuint(tex.Load(int3(x, y, 0)).g));
     written.InterlockedOr(0, 1u);
     root_uav.Store(0, v);
 }

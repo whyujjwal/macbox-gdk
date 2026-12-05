@@ -302,12 +302,15 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         Err(e) => panic!("pipeline: {e}"),
     };
     assert_eq!(pipeline.threads, [64, 1, 1]);
-    // A 4x4 texture of 1.5 everywhere: any filter gives 1.5.
+    // R is uniform for the filtered samples. G identifies each texel for Load.
     const RGBA32_FLOAT: u64 = 125;
     let texture = m
         .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
         .expect("texture");
     let mut texels = [1.5f32; 64];
+    for (index, pixel) in texels.chunks_exact_mut(4).enumerate() {
+        pixel[1] = (index + 1) as f32;
+    }
     m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
     let sampler = m
         .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
@@ -324,7 +327,7 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
-        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
+        views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 2 * 64 * 4 });
         samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
@@ -353,8 +356,14 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0);
     let base = 3.0f32.to_bits();
+    let output = 0x2000 / 4;
     for i in 0..64u32 {
-        assert_eq!(words[0x2000 / 4 + i as usize], base + 7 * i + 10 + 100 + 1000, "output {i}");
+        let lane = i as usize;
+        assert_eq!(words[output + lane], base + 7 * i + 10 + 100 + 1000, "output {i}");
+        let x = lane & 3;
+        let y = (x + 1 + 2 * ((lane >> 2) & 1)) & 3;
+        let green = texels[(4 * y + x) * 4 + 1].to_bits();
+        assert_eq!(words[output + 64 + lane], green, "texture Load({x}, {y}) in lane {lane}");
     }
     assert_eq!(words[0x4000 / 4], 1, "the written-pages bitmap");
     for h in [wh.handle, ws.handle, wd.handle, texture.handle, sampler.handle, pipeline.handle] {
