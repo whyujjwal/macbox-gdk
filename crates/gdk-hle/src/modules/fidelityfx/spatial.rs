@@ -214,6 +214,12 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let mut output = [d.rest[6], d.rest[7]];
         if output == [0; 2] { output = ctx.max_output; }
         if (0..2).any(|i| input[i] > ctx.max_render[i] || output[i] > ctx.max_output[i]) { return PARAMETER; }
+        // The title's render size per dispatch (dynamic resolution moves it).
+        static LAST_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let packed = (u64::from(input[0]) << 32) | u64::from(input[1]);
+        if LAST_INPUT.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed {
+            tracing::info!(?input, ?output, "FidelityFX dispatch render size");
+        }
         let m = mode();
         if m == UpscaleMode::Bilinear {
             if !gdk_gpu::external::spatial_upscale(d.list.cast(), d.resources[0].resource.cast(), d.resources[6].resource.cast(), input, output) {

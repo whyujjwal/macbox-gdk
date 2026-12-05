@@ -7,13 +7,13 @@ Keep proprietary inputs and derived output outside this repository. Use authored
 In any form (files, string literals, comments, tests, fixtures, docs, or URLs):
 
 - Proprietary assets: models, textures, shaders, audio, video, text, archives, screenshots, or gameplay clips (including external links to hosted screenshot/video attachments or release-hosted media galleries).
-- Commercial game executables, DLLs, or excerpts: data sections, strings, tables, resources, executable hashes, per-build RVAs, or byte-level code patches.
-- Hardcoded commercial shader names, shader hashes, or single-title rendering workarounds.
+- Commercial game executables, DLLs, or excerpts: data sections, strings, tables, or resources.
 - Console SDK headers, binaries, or executables.
-- Anything derived from proprietary titles: converted assets, decompiled or disassembled code, shader dumps, frame captures, or extracted tables.
+- Anything copied or converted from proprietary titles: converted assets, decompiler or disassembler output, shader dumps, frame captures, or extracted tables.
 
 ## Allowed
 
+- Title-specific code written here, in its own module behind a switch that is off by default: title names, executable hashes and offsets, per-build patches, shader hashes, single-title workarounds, and our own re-implementations of a title's functions.
 - Clean-room platform-level code implementing public/documented GDK, D3D12.X, RDNA2, DXIL, and Metal specifications.
 - Small interoperability constants (magic numbers, enum values, ABI structs) written clean-room.
 - The single explicitly exempted 77,982-byte BCPack format constant-table file (`crates/gdk-formats/src/bcpack-tables.bin`), checked by exact path and size in `xtask/src/policy.rs`.

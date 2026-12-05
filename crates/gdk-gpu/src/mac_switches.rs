@@ -701,8 +701,8 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 
 /// The clean-up passes over each translated module
 /// (`gdk_shader::emit::Options::shader_clean`; from staged-copy's
-/// `emit/bitcode/opt.rs`): `MACBOX_SHADER_CLEAN=1` turns them on, every
-/// pass unless `MACBOX_SHADER_CLEAN_PASSES` names some (a mask of
+/// `emit/bitcode/opt.rs`): `MACBOX_SHADER_CLEAN=1` turns them on, with the
+/// established set unless `MACBOX_SHADER_CLEAN_PASSES` names some (a mask of
 /// `gdk_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
 /// branch taken says, 16 one read for one place within a block). Off by
@@ -726,8 +726,8 @@ pub(crate) fn shader_clean() -> u32 {
 }
 
 /// [`shader_clean`]'s passes from the two variables; `None` follows `default_on`
-/// (on for native Metal), `0` turns it off, `1` turns on every pass unless the
-/// second variable names a bitmask.
+/// (on for native Metal), `0` turns it off, `1` turns on the established
+/// passes unless the second variable names a bitmask.
 fn shader_clean_passes_with_default(on: Option<&str>, passes: Option<&str>, default_on: bool) -> u32 {
     let enabled = match on.map(str::trim) {
         None => default_on,
@@ -737,12 +737,11 @@ fn shader_clean_passes_with_default(on: Option<&str>, passes: Option<&str>, defa
     if !enabled {
         return 0;
     }
-    let all = gdk_shader::emit::clean::ALL;
     let mask = passes.map(str::trim).and_then(|v| match v.strip_prefix("0x") {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     });
-    mask.map_or(all, |m: u32| m & all)
+    mask.map_or(gdk_shader::emit::clean::DEFAULT, |m: u32| m & gdk_shader::emit::clean::ALL)
 }
 
 #[cfg(test)]
@@ -757,16 +756,18 @@ mod shader_clean_tests {
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {
         let all = gdk_shader::emit::clean::ALL;
+        let established = gdk_shader::emit::clean::DEFAULT;
         assert_eq!(shader_clean_passes(None, None), 0);
         assert_eq!(shader_clean_passes(Some("0"), Some("31")), 0);
         assert_eq!(shader_clean_passes(Some("on"), None), 0);
-        assert_eq!(shader_clean_passes(Some(" 1 "), None), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
+        assert_eq!(shader_clean_passes(Some(" 1 "), None), established);
+        assert_eq!(shader_clean_passes(Some("1"), Some("lots")), established);
         assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
         assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
         assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
         assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
-        assert_eq!(shader_clean_passes_with_default(None, None, true), all);
+        assert_eq!(shader_clean_passes_with_default(None, None, true), established);
+        assert_eq!(shader_clean_passes_with_default(None, Some("0x80"), true), gdk_shader::emit::clean::DOM_LOADS);
         assert_eq!(shader_clean_passes_with_default(None, Some("6"), true), 6);
         assert_eq!(shader_clean_passes_with_default(Some("0"), None, true), 0);
     }

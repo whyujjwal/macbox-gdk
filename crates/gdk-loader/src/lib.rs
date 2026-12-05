@@ -31,6 +31,8 @@ pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
+#[cfg(any(windows, test))]
+pub mod scarlet_resolution;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]

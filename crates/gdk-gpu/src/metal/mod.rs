@@ -72,6 +72,14 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+static HITCH_WRAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static HITCH_WRAP_NS: AtomicU64 = AtomicU64::new(0);
+
+fn hitch_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_HITCH_TRACE").is_some_and(|v| v == "1"))
+}
+
 /// `MTLDevice.recommendedMaxWorkingSetSize` reported at init (bytes, 0 if unknown).
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 
@@ -209,8 +217,13 @@ impl Metal {
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
         let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
+        let started = hitch_trace_on().then(Instant::now);
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
+        if let Some(started) = started {
+            HITCH_WRAP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            HITCH_WRAP_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 
@@ -436,6 +449,14 @@ impl Metal {
     }
 }
 
+/// Cumulative CPU work sampled at the return of each traced present.
+#[derive(Clone, Copy, Default)]
+struct HitchCounters {
+    upload_ns: u64,
+    wrap_calls: u64,
+    wrap_ns: u64,
+}
+
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
@@ -454,6 +475,7 @@ struct Presenting {
     last: Option<Instant>,
     worst_ns: u64,
     hitches: u64,
+    hitch_counters: HitchCounters,
 }
 
 /// How often the frame line is written.
@@ -514,9 +536,19 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let bridge_started = hitch_trace_on().then(Instant::now);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
+        let hitch_sample = bridge_started.map(|started| {
+            let counters = HitchCounters {
+                upload_ns: queue::hitch_upload_ns(),
+                wrap_calls: HITCH_WRAP_CALLS.load(Ordering::Relaxed),
+                wrap_ns: HITCH_WRAP_NS.load(Ordering::Relaxed),
+            };
+            let previous = std::mem::replace(&mut p.hitch_counters, counters);
+            (started, previous, counters)
+        });
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
@@ -524,8 +556,27 @@ impl Metal {
             let gap = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(gap);
             let typical = FRAME_NS.load(Ordering::Relaxed);
-            if typical > 0 && gap > typical * 2 {
+            let hitch = typical > 0 && gap > typical * 2;
+            if hitch {
                 p.hitches += 1;
+            }
+            // Startup has shorter relative hitches. Limit their warnings per summary window.
+            if let Some((started, previous, counters)) = hitch_sample
+                && (gap > 150_000_000 || (hitch && p.hitches <= 3))
+            {
+                tracing::warn!(
+                    frame,
+                    gap_ns = gap,
+                    before_bridge_ns = started.saturating_duration_since(last).as_nanos() as u64,
+                    bridge_cpu_ns = args.cpu_ns,
+                    drawable_wait_ns = args.waited_ns,
+                    drawable_ok = args.ok != 0,
+                    upload_cpu_ns = counters.upload_ns.wrapping_sub(previous.upload_ns),
+                    wrap_calls = counters.wrap_calls.wrapping_sub(previous.wrap_calls),
+                    wrap_cpu_ns = counters.wrap_ns.wrapping_sub(previous.wrap_ns),
+                    refit,
+                    "metal present hitch"
+                );
             }
         }
         if args.ok != 0 {

@@ -254,9 +254,10 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height) = display_mode();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
+        width,
+        height,
         refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
@@ -281,6 +282,24 @@ extern "system" fn modes(
     // SAFETY: checked non-null; room for `count` >= 1 modes.
     unsafe { out.write(mode) };
     S_OK
+}
+
+/// The console display mode's size: 3840x2160, or `MACBOX_DISPLAY_MODE=WxH`
+/// (for example `1280x720`) to report a smaller TV, which a title may size
+/// its output and render targets to.
+fn display_mode() -> (u32, u32) {
+    static MODE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let parsed = std::env::var("MACBOX_DISPLAY_MODE").ok().and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (w >= 320 && h >= 200 && w <= 7680 && h <= 4320).then_some((w, h))
+        });
+        if let Some((w, h)) = parsed {
+            tracing::info!(width = w, height = h, "MACBOX_DISPLAY_MODE: the console display mode is reported as this size");
+        }
+        parsed.unwrap_or((3840, 2160))
+    })
 }
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).

@@ -226,10 +226,16 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         const TEST_VALUES: &[&str] = &[
             "0123456789abcdef", "fedcba9876543210", "0011223344556677", "8899aabbccddeeff",
         ];
-        if ext.as_deref() == Some("rs") && lower.lines().flat_map(|line| line.split('"').skip(1)).any(|value| {
-            matches!(value.len(), 16 | 64)
-                && value.bytes().all(|b| b.is_ascii_hexdigit())
-                && !TEST_VALUES.contains(&value)
+        if ext.as_deref() == Some("rs") && lower.lines().any(|line| {
+            let permitted_build_guard = (path == "crates/gdk-loader/src/scarlet_resolution.rs")
+                .then(|| line.trim().strip_prefix("const retail_build: &str = \"")?.strip_suffix("\";"))
+                .flatten();
+            line.split('"').skip(1).any(|value| {
+                matches!(value.len(), 16 | 64)
+                    && value.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !TEST_VALUES.contains(&value)
+                    && !(value.len() == 64 && permitted_build_guard == Some(value))
+            })
         }) {
             problems.push("hardcoded fingerprint-shaped string".to_owned());
         }
@@ -333,6 +339,18 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::check;
+
+    #[test]
+    fn the_title_build_guard_does_not_exempt_other_payloads() {
+        let path = "crates/gdk-loader/src/scarlet_resolution.rs";
+        let value = "ab".repeat(32);
+        let guard = format!("const RETAIL_BUILD: &str = \"{value}\";");
+        assert!(check(path, guard.as_bytes()).is_empty());
+        assert!(!check("crates/gdk-loader/src/lib.rs", guard.as_bytes()).is_empty());
+        let second = format!("{guard}\nconst OTHER: &str = \"{value}\";");
+        assert!(!check(path, second.as_bytes()).is_empty());
+        assert!(!check(path, b"MZ\0").is_empty());
+    }
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]

@@ -112,11 +112,16 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run.
-extern "system" fn execute(
+extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    execute_lists(this, count, lists, 0);
+}
+
+fn execute_lists(
     #[cfg(windows)] this: This,
     #[cfg(not(windows))] _: This,
     count: u32,
     lists: *const This,
+    #[cfg_attr(not(windows), allow(unused_variables))] frame_token: u64,
 ) {
     if lists.is_null() {
         return;
@@ -125,7 +130,7 @@ extern "system" fn execute(
     if crate::metal::on() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        crate::metal::queue::execute(this, lists);
+        crate::metal::queue::execute(this, lists, frame_token);
         return;
     }
     #[cfg(windows)]
@@ -509,7 +514,7 @@ pub(crate) struct Plane {
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, flags: u32) {
     crate::sync_census::note(crate::sync_census::Site::Execute2, flags, u32::from(token != 0), 0, 0);
-    execute(this, count, lists);
+    execute_lists(this, count, lists, token);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they run, so it signals as Signal does.
@@ -614,11 +619,7 @@ impl Written {
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
             Written::Value(v) => v,
-            Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
-            }
+            Written::GpuTimestamp => gpu_clock(),
             Written::SystemTimestamp => system_timestamp(),
         };
         // SAFETY: the title names writable GPU memory (unified with ours).
@@ -630,6 +631,13 @@ impl Written {
             }
         }
     }
+}
+
+/// The GPU clock now: [`TIMESTAMP_FREQUENCY`] ticks since the process started.
+pub(crate) fn gpu_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64
 }
 
 fn system_timestamp() -> u64 {
@@ -673,6 +681,12 @@ pub fn last_presented() -> (u64, u64) {
     (word >> 24, word & LAST_FRAME_DRAWS)
 }
 
+#[cfg(windows)]
+fn read_plane_word(at: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    crate::host::read_into(at as *const u8, &mut bytes).then(|| u64::from_le_bytes(bytes))
+}
+
 /// Every plane's resources. Only the start of a plane description is
 /// known (token, count, resources), so the planes after the first are
 /// found by their stride: the first offset past the first plane where the
@@ -680,18 +694,14 @@ pub fn last_presented() -> (u64, u64) {
 /// first entry is one of our resources. All reads there are checked.
 #[cfg(windows)]
 fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
-    let read_u64 = |at: usize| {
-        let mut b = [0u8; 8];
-        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
-    };
     let list = |at: usize| -> Option<Vec<This>> {
-        let count = read_u64(at + 8)? as u32;
-        let resources = read_u64(at + 16)? as usize;
+        let count = read_plane_word(at + 8)? as u32;
+        let resources = read_plane_word(at + 16)? as usize;
         if !(1..=16).contains(&count) || resources == 0 {
             return None;
         }
         let all: Option<Vec<This>> = (0..count as usize)
-            .map(|i| read_u64(resources + 8 * i).map(|r| r as This))
+            .map(|i| read_plane_word(resources + 8 * i).map(|r| r as This))
             .collect();
         all.filter(|r| r.iter().all(|&r| crate::resource::is_resource(r)))
     };
@@ -704,10 +714,10 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     };
     let mut all = vec![first];
     if planes > 1
-        && let Some(token) = read_u64(base)
+        && let Some(token) = read_plane_word(base)
         && let Some(stride) = (24..=256)
             .step_by(8)
-            .find(|&o| read_u64(base + o) == Some(token) && list(base + o).is_some())
+            .find(|&o| read_plane_word(base + o) == Some(token) && list(base + o).is_some())
     {
         for k in 1..planes.min(4) as usize {
             match list(base + k * stride) {
@@ -916,6 +926,16 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
+        if crate::metal::queue::trace_fg_present() {
+            // The first plane is validated. The parser locates plane 1 by
+            // requiring the same token. Later planes have no such check.
+            let plane_token = if shown < 2 && texture.is_some() {
+                read_plane_word(plane_parameters as usize).filter(|&t| t != 0)
+            } else {
+                None
+            };
+            tracing::info!(frame, ?plane_token, shown, "Metal FG present token");
+        }
         crate::metal::queue::present(frame, size, texture, overlay);
     }
     #[cfg(all(windows, feature = "diagnostics"))]

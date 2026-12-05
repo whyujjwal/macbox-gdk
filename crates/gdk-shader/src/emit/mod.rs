@@ -1039,6 +1039,20 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Read-only buffer reuse across blocks where every path preserves memory.
+    pub const DOM_LOADS: u32 = super::bitcode::opt::DOM_LOADS;
+    /// Further integer identities and constant reassociation.
+    pub const FOLD_INTEGER: u32 = super::bitcode::opt::FOLD_INTEGER;
+    /// Constant selects and negated guards.
+    pub const FOLD_SELECT: u32 = super::bitcode::opt::FOLD_SELECT;
+    /// Select arms with a matching inverse bitcast or constant.
+    pub const FOLD_BITCAST_SELECT: u32 = super::bitcode::opt::FOLD_BITCAST_SELECT;
+    /// Exact scalar DXIL intrinsic folds.
+    pub const FOLD_INTRINSICS: u32 = super::bitcode::opt::FOLD_INTRINSICS;
+    /// Extraction from packed 16-bit integer pairs.
+    pub const FOLD_PACKED: u32 = super::bitcode::opt::FOLD_PACKED;
+    /// The established native pass set.
+    pub const DEFAULT: u32 = super::bitcode::opt::DEFAULT;
     /// Every pass.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
