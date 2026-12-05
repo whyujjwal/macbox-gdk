@@ -44,6 +44,15 @@ int main(void)
     assert(sample.n == 196 && sample.seconds == 10.0);
     assert(sample.generated == 1);
     assert(fabs(sample.max_ms - 250.0) < 1e-6);
+
+    assert(fg_comp_frame_count(1.0 / 10.0) == 4);
+    assert(fg_comp_frame_count(1.0 / 20.0) == 2);
+    assert(fg_comp_frame_count(1.0 / 30.0) == 2);
+    assert(fg_comp_frame_count(1.0 / 40.0) == 1);
+    assert(fg_comp_frame_count(1.0 / 55.0) == 1);
+    assert(fg_comp_frame_count(1.0 / 60.0) == 1);
+    assert(fg_comp_frame_count(0.30) == 1);
+    assert(fg_comp_frame_count(NAN) == 1);
     return 0;
 }
 C

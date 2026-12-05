@@ -422,6 +422,7 @@ impl Stream {
         sharpness: f32,
         flags: u64,
     ) {
+        super::queue::note_fg_upscale_recorded();
         let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
         let pack_f32 = |lo: f32, hi: f32| pack_u32(lo.to_bits(), hi.to_bits());
         self.push(
@@ -443,6 +444,23 @@ impl Stream {
                 0,
             ],
         );
+    }
+
+    // Stamp the existing reserved operand on the per-execution copy, leaving
+    // the recorded stream and its wire layout untouched.
+    pub(crate) fn tag_temporal_upscales(words: &mut [u64], frame_token: u64) {
+        let mut at = 0;
+        while at < words.len() {
+            let header = words[at];
+            let len = ((header >> 16) & 0xffff) as usize;
+            if len == 0 || len > words.len() - at {
+                break;
+            }
+            if header & 0xffff == Kind::TemporalUpscale as u64 && len == 15 {
+                words[at + 14] = frame_token;
+            }
+            at += len;
+        }
     }
 
     /// `ResolveSubresource`: resolves multisampled `src` (`src_level`, `src_slice`)

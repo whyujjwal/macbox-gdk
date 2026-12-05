@@ -45,6 +45,8 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+mod dominating_loads;
+mod fork_folds;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -61,8 +63,23 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// Reuse a dominating read-only buffer load where all paths preserve memory.
+pub const DOM_LOADS: u32 = 128;
+/// Further exact integer identities and constant reassociation.
+pub const FOLD_INTEGER: u32 = 1 << 8;
+/// Fold integer compares of constant selects and normalize negated guards.
+pub const FOLD_SELECT: u32 = 1 << 9;
+/// Move a bitcast across a select when its arms can be uncast.
+pub const FOLD_BITCAST_SELECT: u32 = 1 << 10;
+/// Fold proven scalar DXIL intrinsics.
+pub const FOLD_INTRINSICS: u32 = 1 << 11;
+/// Fold extraction from packed pairs of 16-bit integers.
+pub const FOLD_PACKED: u32 = 1 << 12;
+const FORK_FOLDS: u32 = FOLD_INTEGER | FOLD_SELECT | FOLD_BITCAST_SELECT | FOLD_INTRINSICS | FOLD_PACKED;
+/// The established set of clean-up passes.
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEFAULT | DOM_LOADS | FORK_FOLDS;
 /// Every pass.
 pub const ALL: u32 = MODULE;
 
@@ -77,6 +94,7 @@ enum Key {
     Call(u32, Vec<V>),
     Gep(Ty, V, Vec<V>),
     Load(V),
+    DominatingLoad(dominating_loads::LoadKey),
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -206,7 +224,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FORK_FOLDS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -659,6 +677,8 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0)
+            .then(|| dominating_loads::Regions::new(self, &tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -726,6 +746,7 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut region = regions.as_ref().map(|r| r.entry(b));
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -789,9 +810,11 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
-                {
+                let fork = (passes & FORK_FOLDS != 0)
+                    .then(|| self.fold_fork(i, passes, &mut changed)).flatten();
+                if let Some(v) = fork.or_else(|| {
+                    (passes & FOLD != 0).then(|| self.simplify(i, &mut changed)).flatten()
+                }) {
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
@@ -801,6 +824,18 @@ impl Module {
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
                 {
+                    if let Some(&first) = known.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    known.insert(key.clone(), V::Inst(i));
+                    added.push(key);
+                }
+                if class == Effect::Reads
+                    && let Some(key) = region.and_then(|r| self.dominating_load_key(i, r))
+                {
+                    let key = Key::DominatingLoad(key);
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -824,6 +859,9 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    if region.is_some() {
+                        region = Some(dominating_loads::Region::AfterWrite(i));
+                    }
                 }
                 kept.push(i);
             }
@@ -1138,6 +1176,112 @@ mod tests {
         let minus4 = m.i32(-4i32 as u32);
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
+        m.write();
+    }
+
+    #[test]
+    fn fork_integer_folds_respect_wrapping_and_shift_width() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (zero, one, two, sixteen, high, all) =
+            (m.i32(0), m.i32(1), m.i32(2), m.i32(16), m.i32(0xffff), m.i32(u32::MAX));
+        let x = m.call(b, reads, vec![one, one]);
+        let self_sub = m.bin(b, Bin::Sub, x, x);
+        let self_xor = m.bin(b, Bin::Xor, x, x);
+        let shift = m.bin(b, Bin::LShr, x, sixteen);
+        let masked = m.bin(b, Bin::And, shift, high);
+        let wide = m.bin(b, Bin::LShr, shift, sixteen);
+        let sub = m.bin(b, Bin::Sub, x, all);
+        let add = m.bin(b, Bin::Add, sub, one);
+        let expected = m.bin(b, Bin::Add, x, two);
+        m.call(b, writes, vec![self_sub, self_xor]);
+        m.call(b, writes, vec![masked, wide]);
+        m.call(b, writes, vec![add, expected]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | REUSE | FOLD_INTEGER);
+        let written = stores(&m, b);
+        assert_eq!(written[0], [zero, zero]);
+        assert_eq!(written[1], [shift, zero]);
+        assert_eq!(written[2][0], written[2][1]);
+        m.write();
+    }
+
+    #[test]
+    fn fork_select_folds_recognize_negated_and_integer_guards() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let i32t = m.int(32);
+        let (zero, one, yes) = (m.i32(0), m.i32(1), m.bool(true));
+        let x = m.call(b, reads, vec![one, one]);
+        let c = m.cmp(b, pred::EQ, x, zero);
+        let nc = m.bin(b, Bin::Xor, c, yes);
+        let select = m.select(b, nc, zero, one);
+        let tested = m.cmp(b, pred::NE, zero, select);
+        let original = m.cast(b, Cast::ZExt, c, i32t);
+        let test = m.cast(b, Cast::ZExt, tested, i32t);
+        m.call(b, writes, vec![test, original]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | REUSE | FOLD_SELECT);
+        let written = stores(&m, b);
+        assert_eq!(written[0][0], written[0][1]);
+        m.write();
+    }
+
+    #[test]
+    fn fork_bitcast_select_keeps_each_arm_bits() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let (zero, one, negative_zero) = (m.i32(0), m.i32(1), m.f32(0x8000_0000));
+        let x = m.call(b, reads, vec![one, one]);
+        let c = m.cmp(b, pred::EQ, x, zero);
+        let cast = m.cast(b, Cast::Bitcast, x, f32t);
+        let select = m.select(b, c, cast, negative_zero);
+        let bits = m.cast(b, Cast::Bitcast, select, i32t);
+        let sign_bit = m.i32(0x8000_0000);
+        let expected = m.select(b, c, x, sign_bit);
+        m.call(b, writes, vec![bits, expected]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | REUSE | FOLD_BITCAST_SELECT);
+        let written = stores(&m, b);
+        assert_eq!(written[0][0], written[0][1]);
+        m.write();
+    }
+
+    #[test]
+    fn fork_intrinsic_folds_require_a_known_typed_intrinsic() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i32t = m.int(32);
+        let binary = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(binary);
+        let intrinsic = m.function("dx.op.binary.i32", binary, Some(Attr::ReadNone), false);
+        let other = m.function("read_other", binary, Some(Attr::ReadNone), false);
+        let (imax, neg, one) = (m.i32(37), m.i32(u32::MAX), m.i32(1));
+        let exact = m.call(b, intrinsic, vec![imax, neg, one]);
+        let unknown = m.call(b, other, vec![imax, neg, one]);
+        m.call(b, writes, vec![exact, unknown]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | FOLD_INTRINSICS);
+        assert_eq!(stores(&m, b)[0], [one, unknown]);
+        m.write();
+    }
+
+    #[test]
+    fn fork_package_folds_keep_the_unsigned_low_half() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (i16t, i32t) = (m.int(16), m.int(32));
+        let (one, sixteen, lo) = (m.i32(1), m.i32(16), m.i32(0xabcd));
+        let x = m.call(b, reads, vec![one, one]);
+        let half = m.cast(b, Cast::Trunc, x, i16t);
+        let wide = m.cast(b, Cast::ZExt, half, i32t);
+        let high = m.bin(b, Bin::Shl, wide, sixteen);
+        let packed = m.bin(b, Bin::Or, lo, high);
+        let high = m.bin(b, Bin::LShr, packed, sixteen);
+        let read = m.cast(b, Cast::Trunc, high, i16t);
+        let result = m.cast(b, Cast::ZExt, read, i32t);
+        m.call(b, writes, vec![result, wide]);
+        m.terminate(b, Term::Ret);
+        m.optimise(DEAD | REUSE | FOLD_PACKED);
+        let written = stores(&m, b);
+        assert_eq!(written[0][0], written[0][1]);
         m.write();
     }
 

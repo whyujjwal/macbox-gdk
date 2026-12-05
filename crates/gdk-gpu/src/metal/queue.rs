@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -95,7 +95,7 @@ fn pending_fence_value(f: usize) -> u64 {
 struct State {
     /// The frame whose viewed textures were brought up to date.
     refreshed: u64,
-    held: Held<Arc<Segment>>,
+    held: Held<QueuedSegment>,
 }
 
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
@@ -200,6 +200,31 @@ struct CompletionState {
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
+// The same recorded segment may be executed again under a different token.
+struct QueuedSegment {
+    segment: Arc<Segment>,
+    frame_token: u64,
+}
+
+static FG_UPSCALE_RECORDED: AtomicBool = AtomicBool::new(false);
+
+fn fg_provenance_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_FG_PROVENANCE").is_some_and(|value| value == "1"))
+}
+
+pub(crate) fn note_fg_upscale_recorded() {
+    if fg_provenance_enabled() {
+        FG_UPSCALE_RECORDED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn trace_fg_present() -> bool {
+    static REMAINING: AtomicU64 = AtomicU64::new(4096);
+    FG_UPSCALE_RECORDED.load(Ordering::Relaxed)
+        && REMAINING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok()
+}
+
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
@@ -335,13 +360,63 @@ fn pay(owed: Owed) {
     if !texbacks.is_empty() {
         crate::texback::land_all_metal(&texbacks);
     }
-    for (address, what, bytes) in owed.writes {
-        what.write(address as *mut u8, bytes);
-    }
+    pay_writes(owed.writes);
     for (fence, value) in owed.signals {
         crate::fence::set(fence as This, value);
     }
     finish_pending(&owed.pending_ids);
+}
+
+/// `MACBOX_TIMESTAMP_SPREAD=1` (off by default): a finished batch's GPU
+/// timestamps are spread evenly, in command order, over the time since the
+/// last batch was paid instead of all reading the moment it was paid. Every
+/// timestamp of a batch otherwise reads the same, so a title timing its own
+/// GPU work sees none and any dynamic resolution never lowers its size.
+fn timestamp_spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MACBOX_TIMESTAMP_SPREAD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("MACBOX_TIMESTAMP_SPREAD=1: a batch's GPU timestamps are spread over its run time");
+        }
+        on
+    })
+}
+
+fn pay_writes(writes: Vec<(u64, crate::queue::Written, usize)>) {
+    use crate::queue::Written;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static STAMPS: AtomicU64 = AtomicU64::new(0);
+    static BATCHES: AtomicU64 = AtomicU64::new(0);
+    static REPORT: AtomicU64 = AtomicU64::new(0);
+    let stamps = writes.iter().filter(|w| matches!(w.1, Written::GpuTimestamp)).count() as u64;
+    if stamps == 0 || !timestamp_spread() {
+        for (address, what, bytes) in writes {
+            what.write(address as *mut u8, bytes);
+        }
+        return;
+    }
+    let now = crate::queue::gpu_clock();
+    let last = LAST.swap(now, Ordering::Relaxed);
+    // Spread over at most 250 ms: a batch after an idle gap ran at its end.
+    let start = if last == 0 || now - last > 25_000_000 { now } else { last };
+    let mut k = 0u64;
+    for (address, what, bytes) in writes {
+        match what {
+            Written::GpuTimestamp => {
+                k += 1;
+                Written::Value(start + (now - start) * k / stamps).write(address as *mut u8, bytes);
+            }
+            _ => what.write(address as *mut u8, bytes),
+        }
+    }
+    let total = STAMPS.fetch_add(stamps, Ordering::Relaxed) + stamps;
+    let batches = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    let report = REPORT.load(Ordering::Relaxed);
+    if now - report >= 1_000_000_000 && REPORT.compare_exchange(report, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(total, batches, last_batch = stamps, last_span_ms = (now - start) as f64 / 1e5, "timestamp spread");
+    }
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker.
@@ -351,7 +426,7 @@ fn pump(s: &mut State) {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_chunk = |items: Vec<(QueuedSegment, bool)>| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -363,7 +438,7 @@ fn pump(s: &mut State) {
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
-        for (segment, need_barrier) in items {
+        for (QueuedSegment { segment, frame_token }, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
@@ -410,11 +485,15 @@ fn pump(s: &mut State) {
                     res
                 };
                 segment.expand_rects();
+                let start = batch_words.len();
                 if let Some((w, b)) = resolved {
                     batch_words.extend_from_slice(&w);
                     keep_bytes.push(b);
                 } else {
                     batch_words.extend_from_slice(segment.stream.words());
+                }
+                if frame_token != 0 {
+                    super::Stream::tag_temporal_upscales(&mut batch_words[start..], frame_token);
                 }
                 any_commands = true;
             }
@@ -429,17 +508,17 @@ fn pump(s: &mut State) {
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `macbox metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_batch = |items: Vec<(QueuedSegment, bool)>| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
         const NEXT_MAX_WORDS: usize = 56_000;
-        let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
+        let mut chunk: Vec<(QueuedSegment, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
         for (seg, barrier) in items {
-            let w = seg.stream.words().len();
+            let w = seg.segment.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
                 submit_chunk(std::mem::take(&mut chunk));
@@ -457,31 +536,31 @@ fn pump(s: &mut State) {
             submit_chunk(chunk);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
+    let mut run = |_queue: usize, segments: Vec<QueuedSegment>| {
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
         submit_batch(segments.into_iter().map(|s| (s, true)).collect());
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+    let mut run_joined = |_queue: Option<usize>, segments: Vec<(QueuedSegment, bool)>| {
         submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect());
     };
-    let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
-        let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
+    let leaves = |s: &QueuedSegment, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
+        let &(at, what, bytes) = s.segment.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
         Some(match what {
             Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
             _ => None,
         })
     };
     let cap = crate::hold::joined::cap();
-    let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
+    let can_join = |piece: &[(QueuedSegment, bool)], _next: &QueuedSegment| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
-    let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
+    let mut finished = |_: &[crate::hold::ValueWait], _: &[&QueuedSegment]| false;
     held.pump(&mut World {
         read: &read,
         fence: &fence,
@@ -516,7 +595,8 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
-pub(crate) fn execute(queue: This, lists: &[This]) {
+pub(crate) fn execute(queue: This, lists: &[This], frame_token: u64) {
+    let frame_token = if frame_token != 0 && fg_provenance_enabled() { frame_token } else { 0 };
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -544,7 +624,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(segment, waits));
+            s.held.push(queue as usize, Item::Segment(QueuedSegment { segment, frame_token }, waits));
         }
     }
     pump(&mut s);
@@ -552,6 +632,8 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
 
 /// CPU time in [`upload_viewed`] (ns).
 static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
+/// A separate cumulative total for hitch tracing, independent of summary resets.
+static HITCH_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_NS: AtomicU64 = AtomicU64::new(0);
 static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_FULL_NS: AtomicU64 = AtomicU64::new(0);
@@ -591,6 +673,10 @@ pub(crate) fn take_upload_ns() -> u64 {
     UPLOAD_NS.swap(0, Ordering::Relaxed)
 }
 
+pub(super) fn hitch_upload_ns() -> u64 {
+    HITCH_UPLOAD_NS.load(Ordering::Relaxed)
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
@@ -627,6 +713,9 @@ fn upload_viewed() {
     };
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    if super::hitch_trace_on() {
+        HITCH_UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
+    }
     if stats_timing_on() {
         if full {
             UPLOAD_FULL_NS.fetch_add(elapsed, Ordering::Relaxed);

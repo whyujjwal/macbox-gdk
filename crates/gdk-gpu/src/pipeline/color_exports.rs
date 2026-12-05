@@ -17,7 +17,7 @@ fn signature_color_exports(signature: &[u8]) -> Option<[u8; 8]> {
     }
     let end = base.checked_add(count.checked_mul(32)?)?;
     let mut exports = [None; 8];
-    for row in signature.get(base..end)?.chunks_exact(32) {
+    for row in signature.get(base..end)?.as_chunks::<32>().0 {
         let name = word(row, 4)? as usize;
         if word(row, 0)? != 0 || name < end || !signature.get(name..)?.contains(&0) {
             return None;
@@ -52,9 +52,8 @@ mod tests {
         let mut bytes = vec![0; names_at];
         bytes[..4].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
         bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
-        for (row, &(kind, target, register, declared, never_written)) in
-            bytes[8..].chunks_exact_mut(32).zip(outputs)
-        {
+        let (rows, _) = bytes[8..].as_chunks_mut::<32>();
+        for (row, &(kind, target, register, declared, never_written)) in rows.iter_mut().zip(outputs) {
             row[4..8].copy_from_slice(&(names_at as u32).to_le_bytes());
             row[8..12].copy_from_slice(&target.to_le_bytes());
             row[12..16].copy_from_slice(&kind.to_le_bytes());

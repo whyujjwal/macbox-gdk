@@ -104,6 +104,16 @@ pub fn run(
     gdk_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = gdk_loader::load(&prepared, &images)?;
     drop(prepared);
+    if execute {
+        // SAFETY: the image is mapped and title initialization has not started.
+        unsafe {
+            gdk_loader::scarlet_resolution::apply_requested(
+                image.base(),
+                image.info().size_of_image as usize,
+                hash.as_str(),
+            );
+        }
+    }
     gdk_hle::runtime::set_main_image(image.base());
     gdk_hle::runtime::set_image_path(image.base(), exe);
     println!(
