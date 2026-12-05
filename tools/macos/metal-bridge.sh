@@ -1226,6 +1226,101 @@ static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
 
+// How long the real frame waits after the interpolated one, as a fraction
+// of the game's frame interval (`MACBOX_FG_PACE`, default 0.35; 0.5 spaces
+// the two evenly) and at most `MACBOX_FG_PACE_MAX_MS` (default 14). A game
+// below 30 fps needs a higher cap, or the two frames land together and the
+// rest of the interval shows nothing new.
+static double fg_pace_fraction(void)
+{
+    static double v = -1;
+    if (v < 0) {
+        const char *e = getenv("MACBOX_FG_PACE");
+        double x = (e && e[0]) ? atof(e) : 0.35;
+        v = (x >= 0.1 && x <= 0.9) ? x : 0.35;
+    }
+    return v;
+}
+
+static double fg_pace_cap(void)
+{
+    static double v = -1;
+    if (v < 0) {
+        const char *e = getenv("MACBOX_FG_PACE_MAX_MS");
+        double x = (e && e[0]) ? atof(e) : 14.0;
+        v = ((x >= 4.0 && x <= 125.0) ? x : 14.0) * 1e-3;
+    }
+    return v;
+}
+
+// BEGIN PRESENT PACING
+struct pacing_window { double last, start, gaps[4096]; unsigned n, generated; };
+struct pacing_sample { double seconds, p50_ms, p90_ms, max_ms; unsigned n, generated; };
+enum pacing_result { PACING_PENDING, PACING_READY, PACING_INTERRUPTED };
+
+static int pacing_compare_gap(const void *left, const void *right)
+{
+    double a = *(const double *)left, b = *(const double *)right;
+    return (a > b) - (a < b);
+}
+
+static enum pacing_result pacing_record(struct pacing_window *w, double t, int generated, struct pacing_sample *sample)
+{
+    if (!isfinite(t) || t <= w->last) return PACING_PENDING;
+    if (!w->last) {
+        w->last = w->start = t;
+        return PACING_PENDING;
+    }
+    double gap = t - w->last;
+    w->last = t;
+    // Report interruptions separately and start a fresh rate window. Short
+    // presentation hitches still count toward the window's percentiles.
+    if (gap >= 2.0) {
+        w->start = t;
+        w->n = 0;
+        w->generated = 0;
+        sample->seconds = gap;
+        return PACING_INTERRUPTED;
+    }
+    w->gaps[w->n++] = gap * 1e3;
+    w->generated += generated != 0;
+    double seconds = t - w->start;
+    if (seconds < 10.0 && w->n < sizeof(w->gaps) / sizeof(w->gaps[0])) return PACING_PENDING;
+
+    unsigned n = w->n;
+    unsigned n_generated = w->generated;
+    w->start = t;
+    w->n = 0;
+    w->generated = 0;
+    if (n < 9) return PACING_PENDING;
+    qsort(w->gaps, n, sizeof(w->gaps[0]), pacing_compare_gap);
+    *sample = (struct pacing_sample){seconds, w->gaps[n / 2], w->gaps[n * 9 / 10], w->gaps[n - 1], n, n_generated};
+    return PACING_READY;
+}
+
+// END PRESENT PACING
+
+// With MACBOX_METAL_STATS, report continuous windows of real and generated
+// drawable presentations and identify longer interruptions separately.
+static void pacing_watch(id<MTLDrawable> d, int generated)
+{
+    if (!d || !stats_enabled()) return;
+    [d addPresentedHandler:^(id<MTLDrawable> shown) {
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        static struct pacing_window window;
+        struct pacing_sample sample;
+        os_unfair_lock_lock(&lock);
+        enum pacing_result result = pacing_record(&window, shown.presentedTime, generated, &sample);
+        if (result == PACING_READY)
+            fprintf(stderr, "macbox_metal: present pacing n=%u (%.1f/s) p50=%.1fms p90=%.1fms max=%.1fms real=%u generated=%u\n",
+                    sample.n, sample.n / sample.seconds, sample.p50_ms, sample.p90_ms, sample.max_ms,
+                    sample.n - sample.generated, sample.generated);
+        else if (result == PACING_INTERRUPTED)
+            fprintf(stderr, "macbox_metal: present pacing interruption gap=%.1fms\n", sample.seconds * 1e3);
+        os_unfair_lock_unlock(&lock);
+    }];
+}
+
 #if MACBOX_HAVE_MFX_FG
 struct mfx_fg_entry {
     int used;
@@ -2096,9 +2191,10 @@ static NTSTATUS present(void *p)
                                 float dt = (float)elapsed_s;
                                 if (dt < 0.008f) dt = 0.008f;
                                 if (dt > 0.125f) dt = 0.125f;
-                                double half_dt = fg_ema_dt * 0.35;
+                                double half_dt = fg_ema_dt * fg_pace_fraction();
                                 if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > 0.014) half_dt = 0.014;
+                                double pace_cap = fg_pace_cap();
+                                if (half_dt > pace_cap) half_dt = pace_cap;
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -2213,6 +2309,7 @@ static NTSTATUS present(void *p)
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
+                                pacing_watch(drawable_interp, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 [cb_interp commit];
 
@@ -2317,6 +2414,7 @@ static NTSTATUS present(void *p)
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             }
         }];
+        pacing_watch(drawable, 0);
         if (fg_paced_real) {
             [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         } else {

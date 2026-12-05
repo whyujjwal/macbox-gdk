@@ -62,6 +62,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
 | `MACBOX_FIDELITYFX_QUERY_TRACE=1` | Log the first native FidelityFX query and the first requested ratio or render resolution. Enable the `gdk_hle::modules::fidelityfx::spatial=info` log target. |
 | `MACBOX_METALFX_SHARPNESS=<0..1>` | Optional perceptual RCAS post-upscale sharpening strength (default `0`, or title-requested sharpness when non-zero) |
+| `MACBOX_FG_PACE=<fraction>` | With `MACBOX_METALFX_FG=1`, delay the real frame by this fraction of the current frame interval after a generated frame. The default is `0.35`. Use `0.5` for even spacing. |
+| `MACBOX_FG_PACE_MAX_MS=<ms>` | Cap that delay in milliseconds. The default is `14`. A higher value may help space frames at low render rates. |
 | `MACBOX_METAL_STRETCH=1` | Stretch presented frame to fill the drawable instead of aspect-preserving letterboxing |
 | `MACBOX_METAL_RETINA=0` | Keep the Metal layer at scale 1 instead of the window's screen scale (by default the drawable matches the window's pixels on Retina displays, so the picture is not upscaled again by the system) |
 | `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (adaptive default: `100` ms on first use when `<= 8` pipelines are queued, dropping to `20` ms during bursts or on repeat frames; setting this fixes an exact budget) |
@@ -72,7 +74,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
+| `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing). Also report confirmed display intervals and counts of real and generated frames. |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_PRESENT_PROBE=1\|2` | Log coarse RGB ranges and non-dark sample counts from native present and each upscaler’s color input and output at most every five seconds. Mode `2` also reads the composited drawable and disables its framebuffer-only optimization. Reads RGBA8, BGRA8, RGBA16Float, and RGB9E5. |
 | `MACBOX_METAL_UPSCALE_PROVENANCE=1` | Log the native upscaler input’s guest allocation, Metal handle, and same-address texture candidates. Recorded write frames describe command recording and may omit shader UAV writes. |
